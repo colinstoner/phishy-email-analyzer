@@ -176,9 +176,9 @@ const CampaignResponseConfigSchema = z.object({
       /** Name or ARN of the Graph write broker function (used only in `live` mode) */
       writeBrokerFunctionName: z.string().max(170).optional(),
       /**
-       * Live only: a copy, which must carry the anchor's own Internet
-       * Message-ID, must have arrived within this many minutes of the anchor
-       * (one Message-ID is one submission, so its deliveries cluster).
+       * Live only: a copy (same sender and exact subject as the anchor)
+       * must have arrived within this many minutes of the anchor. The name
+       * is historical: the copy need not carry the anchor's Message-ID.
        * Default 60. The write broker re-checks each copy in anchor ± this.
        */
       sameMessageSpreadMinutes: z.number().int().min(5).max(360).optional(),

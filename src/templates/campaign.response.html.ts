@@ -762,7 +762,7 @@ function describeProposal(
     const basis = scope.live;
     const excluded = basis.excluded
       ? [
-          `${basis.excluded} copy(ies) matched by the lookup but not provably the same email: not included in removal`,
+          `${basis.excluded} copy(ies) matched by the lookup but with another sender or subject, or outside the time window: not included in removal`,
         ]
       : [];
     const all = [...excluded, ...left];
@@ -794,9 +794,10 @@ const LIVE_UNAVAILABLE: Record<LiveUnavailableReason, string> = {
 };
 
 /**
- * What a live removal rests on, in the approver's words: how many distinct
- * emails, that every copy has the reported email's exact sender and subject,
- * the time span, and how the copies were tied to the reported email.
+ * What a live removal rests on, in the approver's words: how many copies,
+ * as how many separately sent messages, that every one has the reported
+ * email's exact sender and subject, the time span, and which reported copy
+ * they are measured from.
  */
 function liveBasisText(
   copies: number,
@@ -821,7 +822,21 @@ function liveBasisText(
     legacy > 0
       ? ` ${legacy} of them were proposed by an earlier version because their size matched; they will not be moved.`
       : '';
-  return `moves ${copies} copy(ies) in ${mailboxes} mailbox(es) to each person's Deleted Items, all carrying the same Internet Message-ID as the reported copy, from ${sender} with exactly the subject "${subject}"${span} (within ${basis.sameMessageSpreadMinutes} minutes of the reported copy).${legacyNote} The reported copy is the one in the reporter's own mailbox whose Message-ID and subject the reporter's forward names in its own headers, the only message with that ID there, which the reporter forwarded; the write broker re-checks each copy before moving it. A legitimate email from the same sender with the same subject and the same Message-ID in that window would also be moved: check the sender and subject before approving. Nothing is permanently deleted, and each person whose copy is moved gets a short notice.`;
+  // A scope stored by an earlier version names only copies carrying the
+  // reported copy's own Message-ID, and is still held to that
+  const bySenderAndSubject = basis.match === 'sender_subject';
+  const sent = basis.distinctMessages ?? 0;
+  const how = bySenderAndSubject
+    ? `every one from ${sender} with exactly the subject "${subject}"${span} (within ${basis.sameMessageSpreadMinutes} minutes of the reported copy)${
+        sent > 1
+          ? `. They were sent as ${sent} separate messages, so they do not all carry the reported copy's Message-ID; they are matched on sender, exact subject and arrival time`
+          : ''
+      }`
+    : `all carrying the same Internet Message-ID as the reported copy, from ${sender} with exactly the subject "${subject}"${span} (within ${basis.sameMessageSpreadMinutes} minutes of the reported copy)`;
+  const caution = bySenderAndSubject
+    ? 'A legitimate email from the same sender with exactly the same subject that arrived in that window would also be moved: check the sender, subject, number of copies and times before approving.'
+    : 'A legitimate email from the same sender with the same subject and the same Message-ID in that window would also be moved: check the sender and subject before approving.';
+  return `moves ${copies} copy(ies) in ${mailboxes} mailbox(es) to each person's Deleted Items, ${how}.${legacyNote} The reported copy is the one in the reporter's own mailbox whose Message-ID and subject the reporter's forward names in its own headers, the only message with that ID there, which the reporter forwarded; the write broker re-checks each copy before moving it. ${caution} Nothing is permanently deleted, and each person whose copy is moved gets a short notice.`;
 }
 
 interface Proposals {

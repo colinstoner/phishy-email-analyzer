@@ -134,8 +134,8 @@ export interface BlastRadiusRecipient {
   messageIds?: string[];
   /**
    * Per copy (same order as `messageIds`), what the mailbox stored about it,
-   * so a live removal can decide whether the copy is provably the same email
-   * as the incident's anchor: its Internet Message-ID, From address, the
+   * so a live removal can decide whether the copy matches the incident's
+   * anchor on sender, exact subject and arrival time: its Internet Message-ID, From address, the
    * SHA-256 of its normalized subject (`subjectKeyHash`; the subject text is
    * not kept) and when it arrived. Hostile values (the sender chose them),
    * compared as data and never rendered.

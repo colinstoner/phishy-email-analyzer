@@ -60,6 +60,7 @@ import { stripAngleBrackets } from '../graph/trace.operations';
 import {
   ActionResult,
   IncidentReach,
+  LiveRemovalBasis,
   RemovalMailbox,
   RemovalScope,
   RemovedMailbox,
@@ -114,21 +115,27 @@ function chunk(mailboxes: RemoveMessagesMailbox[]): RemoveMessagesMailbox[][] {
  */
 function toRequest(
   mailbox: RemovalMailbox,
-  anchorMessageId: string | undefined
+  basis: LiveRemovalBasis | undefined
 ): {
   request?: RemoveMessagesMailbox;
   unchecked: number;
   notSameMessage: number;
 } {
-  // A scope stored by the version that also admitted copies on message
-  // size may name copies with another Message-ID: never sent
+  // A scope computed under the sender-and-subject rule names each copy
+  // with its own Message-ID. A scope stored by an earlier version (no
+  // `match`) was approved as "the anchor's Message-ID only", and one such
+  // version also admitted copies on message size: those are never sent
   const allChecks = mailbox.verify ?? [];
-  const sameMessage = allChecks.filter(
-    check =>
-      anchorMessageId !== undefined &&
-      stripAngleBrackets(check.internetMessageId.trim()) ===
-        stripAngleBrackets(anchorMessageId.trim())
-  );
+  const anchorMessageId = basis?.anchor.internetMessageId;
+  const sameMessage =
+    basis?.match === 'sender_subject'
+      ? allChecks
+      : allChecks.filter(
+          check =>
+            anchorMessageId !== undefined &&
+            stripAngleBrackets(check.internetMessageId.trim()) ===
+              stripAngleBrackets(anchorMessageId.trim())
+        );
   const checks = new Map(sameMessage.map(check => [check.messageId, check]));
   const stillNamed = new Set(mailbox.messageIds);
   const notSameMessage = allChecks.filter(
@@ -188,7 +195,7 @@ export class LiveRemovalExecutor implements RemovalExecutor {
     // 2. Each copy with its own recorded check; none without one
     const requests: RemoveMessagesMailbox[] = [];
     for (const mailbox of still) {
-      const entry = toRequest(mailbox, approved.live?.anchor.internetMessageId);
+      const entry = toRequest(mailbox, approved.live);
       if (entry.request) {
         requests.push(entry.request);
       }
@@ -400,7 +407,7 @@ export class LiveRemovalExecutor implements RemovalExecutor {
     }
     if (detail.notSameMessage > 0) {
       lines.push(
-        `${detail.notSameMessage} message(s) were not attempted: they were proposed because their size matched, not because they carry the reported copy's Internet Message-ID, and this version of Phishy removes only copies with that Message-ID. They were left alone.`
+        `${detail.notSameMessage} message(s) were not attempted: they were proposed by an earlier version of Phishy under a rule this version no longer applies to its proposals. Approve a new removal from the next incident update. They were left alone.`
       );
     }
     if (detail.noLongerMatched > 0) {
