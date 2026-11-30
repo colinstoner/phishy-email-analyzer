@@ -54,12 +54,15 @@ import { displayText } from './display';
 import type { RemovalExecutionOptions, RemovalExecutor } from './executors';
 import {
   DEFAULT_SAME_MESSAGE_SPREAD_MINUTES,
+  anchorWindow,
   computeLiveRemovalScope,
 } from './removal.eligibility';
 import { stripAngleBrackets } from '../graph/trace.operations';
 import {
   ActionResult,
   IncidentReach,
+  LiveCopyCheck,
+  LiveRemovalBasis,
   RemovalMailbox,
   RemovalScope,
   RemovedMailbox,
@@ -114,21 +117,43 @@ function chunk(mailboxes: RemoveMessagesMailbox[]): RemoveMessagesMailbox[][] {
  */
 function toRequest(
   mailbox: RemovalMailbox,
-  anchorMessageId: string | undefined
+  basis: LiveRemovalBasis | undefined
 ): {
   request?: RemoveMessagesMailbox;
   unchecked: number;
   notSameMessage: number;
 } {
-  // A scope stored by the version that also admitted copies on message
-  // size may name copies with another Message-ID: never sent
+  // A scope computed under the sender-and-subject rule names each copy
+  // with its own Message-ID. A scope stored by an earlier version (no
+  // `match`) was approved as "the anchor's Message-ID only", and one such
+  // version also admitted copies on message size: those are never sent
   const allChecks = mailbox.verify ?? [];
-  const sameMessage = allChecks.filter(
-    check =>
-      anchorMessageId !== undefined &&
-      stripAngleBrackets(check.internetMessageId.trim()) ===
-        stripAngleBrackets(anchorMessageId.trim())
-  );
+  const anchorMessageId = basis?.anchor.internetMessageId;
+  // Either way a check is sent only if it still says what the anchor says:
+  // its sender, its subject hash and its window (defence in depth: the
+  // stored scope is not trusted to be what `computeLiveRemovalScope` wrote)
+  const window = basis
+    ? anchorWindow(basis.anchor, {
+        sameMessageSpreadMinutes:
+          basis.sameMessageSpreadMinutes ?? DEFAULT_SAME_MESSAGE_SPREAD_MINUTES,
+      })
+    : undefined;
+  const fromAnchor = (check: LiveCopyCheck): boolean =>
+    basis !== undefined &&
+    window !== undefined &&
+    check.senderAddress === basis.anchor.senderAddress &&
+    check.subjectHash === basis.anchor.subjectHash &&
+    Date.parse(check.receivedFrom) === window.from &&
+    Date.parse(check.receivedTo) === window.to;
+  const sameMessage =
+    basis?.match === 'sender_subject'
+      ? allChecks.filter(fromAnchor)
+      : allChecks.filter(
+          check =>
+            anchorMessageId !== undefined &&
+            stripAngleBrackets(check.internetMessageId.trim()) ===
+              stripAngleBrackets(anchorMessageId.trim())
+        );
   const checks = new Map(sameMessage.map(check => [check.messageId, check]));
   const stillNamed = new Set(mailbox.messageIds);
   const notSameMessage = allChecks.filter(
@@ -188,7 +213,7 @@ export class LiveRemovalExecutor implements RemovalExecutor {
     // 2. Each copy with its own recorded check; none without one
     const requests: RemoveMessagesMailbox[] = [];
     for (const mailbox of still) {
-      const entry = toRequest(mailbox, approved.live?.anchor.internetMessageId);
+      const entry = toRequest(mailbox, approved.live);
       if (entry.request) {
         requests.push(entry.request);
       }
@@ -312,7 +337,9 @@ export class LiveRemovalExecutor implements RemovalExecutor {
   }
 
   private newEligibleSinceApproval(approved: RemovalScope, current: IncidentReach): number {
-    if (!approved.live) {
+    // Only for a scope computed under today's rule: a scope approved under
+    // the earlier one left other Message-IDs out on purpose
+    if (approved.live?.match !== 'sender_subject') {
       return 0;
     }
     const named = new Set(approved.mailboxes.flatMap(m => m.messageIds));
@@ -400,7 +427,7 @@ export class LiveRemovalExecutor implements RemovalExecutor {
     }
     if (detail.notSameMessage > 0) {
       lines.push(
-        `${detail.notSameMessage} message(s) were not attempted: they were proposed because their size matched, not because they carry the reported copy's Internet Message-ID, and this version of Phishy removes only copies with that Message-ID. They were left alone.`
+        `${detail.notSameMessage} message(s) were not attempted: the check recorded for them does not match this removal's reported email, or they were proposed by an earlier version of Phishy under its narrower rule. Approve a new removal from the next incident update. They were left alone.`
       );
     }
     if (detail.noLongerMatched > 0) {
@@ -410,7 +437,7 @@ export class LiveRemovalExecutor implements RemovalExecutor {
     }
     if (detail.newSinceApproval > 0) {
       lines.push(
-        `${detail.newSinceApproval} newer copy(ies) of the same email were found that the approved scope does not name; they were not included (a new approval would be needed).`
+        `${detail.newSinceApproval} further copy(ies) matching the reported email's sender, subject and time were found that the approved scope does not name; they were not included (a new approval would be needed).`
       );
     }
     if (detail.errors.shown.length > 0) {

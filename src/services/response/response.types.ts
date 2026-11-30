@@ -135,12 +135,22 @@ export type LiveUnavailableReason = 'no_anchor' | 'not_malicious' | 'no_reports'
 /** What a live removal's scope rests on, for the approver */
 export interface LiveRemovalBasis {
   anchor: RemovalAnchor;
-  /** Every included copy carries the anchor's Message-ID and arrived within this of the anchor */
+  /**
+   * The rule the scope was computed under. `sender_subject`: every included
+   * copy has the anchor's sender and exact subject and arrived in the window,
+   * with its own Message-ID recorded. Absent on a scope stored by an earlier
+   * version, whose copies all had to carry the anchor's Message-ID: the
+   * executor still holds such a scope to that.
+   */
+  match?: 'sender_subject';
+  /** Separately sent messages (distinct Message-IDs) among the included copies */
+  distinctMessages?: number;
+  /** Every included copy arrived within this many minutes of the anchor */
   sameMessageSpreadMinutes: number;
   /** Arrival span (ISO) of the included copies */
   firstReceivedAt?: string;
   lastReceivedAt?: string;
-  /** Copies the lookup matched that are not provably the same email: not included */
+  /** Copies the lookup matched that fail the rule (sender, exact subject, window): not included */
   excluded: number;
 }
 
@@ -148,7 +158,7 @@ export interface RemovalScope {
   kind: 'remove_messages';
   /**
    * `live` only for a scope computed under the live rules (an anchor, and
-   * only copies provably the same email); absent means a dry run. Part of
+   * only copies that match it on sender, exact subject and time); absent means a dry run. Part of
    * the scope, so of its hash and of what the reference approves: a dry-run
    * proposal can never be carried out live.
    */

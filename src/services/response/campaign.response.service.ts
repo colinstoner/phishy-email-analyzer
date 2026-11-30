@@ -405,7 +405,8 @@ export class CampaignResponseService {
   /**
    * The removal to propose. A LIVE scope only when this deployment removes
    * live AND the incident has reports, a malicious verdict and a confirmed
-   * anchor; it then names only copies provably the anchor's email. Anything
+   * anchor; it then names only copies with the anchor's sender and exact
+   * subject that arrived within the spread of it. Anything
    * else is the dry-run scope, which in a live deployment says why it is not
    * live. The mode is part of the scope, so of what the reference approves.
    */

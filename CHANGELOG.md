@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A Microsoft 365 setup guide** (`docs/MICROSOFT_365.md`): the stages in order, from forwarding to Graph reads, campaign response, the Outlook Report button and approved removal, with a test after each. It documents the Report-button route for the first time: Defender delivers user reports only to a mailbox in the organization (not an outside address or a mail contact), so the reports go to a reporting mailbox and a mail-flow rule Bccs them to Phishy.
 
+### Changed
+
+- **A live removal now covers a wave sent as separate messages.** A copy is eligible when it has the reported copy's From address and exactly its subject and arrived within `sameMessageSpreadMinutes` (default 60) of it; it no longer has to carry the reported copy's Internet Message-ID. Real waves were sent as many separate messages within a minute (51 copies under 19 Message-IDs in one case), so the earlier rule moved a few percent of a wave. Everything else is unchanged: a live removal still needs the confirmed anchor and the exact approval; each copy is recorded with its own Message-ID and the write broker still re-checks every copy's Message-ID, sender, subject and arrival window before moving it; the write protocol is unchanged. The proposal now says how many separately sent messages the copies are, and warns that a legitimate email from the same sender with exactly the same subject in that window would also be moved. A removal proposed by an earlier version is still held to the earlier rule. CLAUDE.md invariant 7 is updated to state the new rule.
+
 ### Fixed
 
 - **A forward of an email sent to Bcc recipients only is now read correctly.** Outlook writes no "To:" line in the forwarded block when the original had no visible recipient, and the block was not recognized without one. The claimed sent time was then missing, so the original-message lookup was skipped (`no_claimed_time`) and the incident could only be offered a dry-run removal. The block is now recognized with or without "To:".

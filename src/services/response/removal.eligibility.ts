@@ -21,12 +21,15 @@
  *    stored values; Exchange's last verb on it must be "forwarded"; its
  *    normalized subject must not be empty.
  * 2. One eligibility rule. A copy is eligible only when ALL hold: it has a
- *    mailbox ID and Graph ID; its Internet Message-ID is the anchor's; its
- *    From address equals the anchor's (case aside); its normalized subject
- *    equals the anchor's exactly (`subjectKeyHash`); and it arrived within
- *    `sameMessageSpreadMinutes` of the anchor (one Message-ID is one
- *    submission, whose deliveries cluster). Missing data is never a match.
- *    There is no setting that loosens this.
+ *    mailbox ID and Graph ID; Exchange stored an Internet Message-ID for it
+ *    (its own: recorded so the write broker moves that message and no
+ *    other); its From address equals the anchor's (case aside); its
+ *    normalized subject equals the anchor's exactly (`subjectKeyHash`); and
+ *    it arrived within `sameMessageSpreadMinutes` of the anchor. The copy
+ *    need NOT carry the anchor's Message-ID: real waves are sent as many
+ *    separate messages (one per handful of Bcc recipients) within minutes,
+ *    each with its own ID. Missing data is never a match. There is no
+ *    setting that loosens this.
  * 3. Copies that fail stay in the reach (warnings are unchanged) and are
  *    counted as excluded, never silently dropped.
  */
@@ -233,7 +236,10 @@ export function anchorWindow(
   return { from: at - span, to: at + span };
 }
 
-/** Is this copy eligible: the anchor's Message-ID, sender, exact subject, inside the window? */
+/**
+ * Is this copy eligible: a stored Message-ID of its own, the anchor's sender
+ * and exact subject, inside the window?
+ */
 export function copyEligible(
   detail: CopyDetail | undefined,
   messageId: string,
@@ -243,7 +249,7 @@ export function copyEligible(
   if (detail?.messageId !== messageId) {
     return false;
   }
-  if (!sameId(detail.internetMessageId, anchor.internetMessageId)) {
+  if (!detail.internetMessageId || bare(detail.internetMessageId) === '') {
     return false;
   }
   if (!detail.senderAddress || detail.senderAddress !== anchor.senderAddress) {
@@ -259,8 +265,9 @@ export function copyEligible(
 
 /**
  * The live removal scope: only eligible copies, per mailbox, each with what
- * the write broker must re-verify (the anchor's Message-ID, sender, subject
- * hash and the anchor ± spread window). Same caps and skips as
+ * the write broker must re-verify (the copy's own Message-ID as the lookup
+ * recorded it, the anchor's sender and subject hash, and the anchor ±
+ * spread window). Same caps and skips as
  * `computeRemovalScope`, plus the count of copies the lookup matched but
  * that are not eligible.
  */
@@ -279,6 +286,7 @@ export function computeLiveRemovalScope(
   let excluded = 0;
   let first: number | undefined;
   let last: number | undefined;
+  const distinct = new Set<string>();
 
   for (const recipient of reach.recipients) {
     if (recipient.mailbox !== 'found') {
@@ -324,6 +332,7 @@ export function computeLiveRemovalScope(
       continue;
     }
     for (const copy of eligible) {
+      distinct.add(bare(copy.check.internetMessageId));
       first = first === undefined ? copy.at : Math.min(first, copy.at);
       last = last === undefined ? copy.at : Math.max(last, copy.at);
     }
@@ -340,6 +349,8 @@ export function computeLiveRemovalScope(
 
   const live: LiveRemovalBasis = {
     anchor,
+    match: 'sender_subject',
+    distinctMessages: distinct.size,
     sameMessageSpreadMinutes: rules.sameMessageSpreadMinutes,
     ...(first !== undefined ? { firstReceivedAt: new Date(first).toISOString() } : {}),
     ...(last !== undefined ? { lastReceivedAt: new Date(last).toISOString() } : {}),
