@@ -54,8 +54,9 @@ export function blockAfterMarker(text: string, marker: RegExp): string | null {
 
 /**
  * Outlook's marker-less forwarded block, as
- * `/From:.*\r?\n(?:Sent|Date):.*\r?\nTo:.*\r?\n(?:Cc:.*\r?\n)?Subject:.*` + `/i`
- * matched it (match[0]), found line by line. Outlook for Windows and the web
+ * `/From:.*\r?\n(?:Sent|Date):.*\r?\n(?:To:.*\r?\n)?(?:Cc:.*\r?\n)?Subject:.*` + `/i`
+ * matched it (match[0]), found line by line. Outlook writes no "To:" line
+ * when the original had no visible recipient (everyone in Bcc). Outlook for Windows and the web
  * write "Sent:", Outlook for Mac writes "Date:"; the block runs through the
  * end of the Subject line so its value is part of it.
  */
@@ -81,7 +82,7 @@ export function outlookHeaderBlock(text: string): string | null {
     return starts[k] + end;
   };
 
-  for (let k = 0; k + 3 < lines.length; k++) {
+  for (let k = 0; k + 2 < lines.length; k++) {
     const from = body(k);
     // `.*` after "From:" cannot cross a CR or line separator inside the line,
     // so only a "From:" after the last one can reach the line feed
@@ -101,8 +102,10 @@ export function outlookHeaderBlock(text: string): string | null {
     }
     if (fromAt === -1) continue;
     if (!fullLine(k + 1, 'sent:') && !fullLine(k + 1, 'date:')) continue;
-    if (!fullLine(k + 2, 'to:')) continue;
-    const end = (fullLine(k + 3, 'cc:') ? subjectEnd(k + 4) : null) ?? subjectEnd(k + 3);
+    // "To:" and "Cc:" are each optional, in that order, before "Subject:"
+    let next = k + 2;
+    if (fullLine(next, 'to:')) next++;
+    const end = (fullLine(next, 'cc:') ? subjectEnd(next + 1) : null) ?? subjectEnd(next);
     if (end !== null) return text.slice(starts[k] + fromAt, end);
   }
   return null;
