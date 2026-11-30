@@ -36,6 +36,7 @@ import type { CampaignResponseConfig } from '../../../../src/config/schema';
 import { DEFAULT_ALREADY_CLICKED_INSTRUCTIONS } from '../../../../src/config/schema';
 import type {
   IncidentReach,
+  LiveCopyCheck,
   RemovalAnchor,
   RemovalScope,
   ResponseAction,
@@ -630,7 +631,9 @@ describe('LiveRemovalExecutor', () => {
     const text = result.summary.join('\n');
     expect(text).toContain('2 message(s) moved to Deleted Items in 2 mailbox(es)');
     // The new copy in mailbox 1 and person4's are the same email, not approved
-    expect(text).toContain('2 newer copy(ies) of the same email were found');
+    expect(text).toContain(
+      "2 further copy(ies) matching the reported email's sender, subject and time were found that the approved scope does not name"
+    );
   });
 
   it('lists only moved copies in removed, and reports every outcome by count', async () => {
@@ -959,7 +962,7 @@ describe('a live removal through CampaignResponseService', () => {
     );
     expect(text).not.toMatch(/size|distinct email|strongest|is the reported email itself/);
     expect(text).toContain(
-      '3 copy(ies) matched by the lookup but with another sender or subject, or outside the time window: not included in removal'
+      "3 copy(ies) matched by the lookup but not confirmed to have the reported email's sender, exact subject and arrival time: not included in removal"
     );
     expect(text).toContain(`APPROVE REMOVAL ${removal.reference}`);
     // A later report does not run it either
@@ -1002,6 +1005,24 @@ describe('a live removal through CampaignResponseService', () => {
     await svc.handleApprovals(approveLine(removal.reference), TEAM[0]);
     const ids = broker.calls[0].params.mailboxes.flatMap(m => m.messages.map(x => x.messageId));
     expect(ids.sort()).toEqual(['AAMkAG-1', 'AAMkAG-reporter'].sort());
+  });
+
+  it('never sends a stored check that no longer says what the anchor says', async () => {
+    const { service: svc, store, broker } = service();
+    await svc.handleCampaignReport(campaignReport([recipient(1), recipient(2), recipient(3)]));
+    const removal = removals(store)[0];
+    const scope = removal.scope as RemovalScope;
+    const tamper = (address: string, change: Partial<LiveCopyCheck>): void => {
+      const mailbox = scope.mailboxes.find(m => m.address === address)!;
+      mailbox.verify = mailbox.verify!.map(check => ({ ...check, ...change }));
+    };
+    tamper('person1@example.com', { senderAddress: 'hr@example.com' });
+    tamper('person2@example.com', { subjectHash: subjectKeyHash('Payroll for November') });
+    tamper('person3@example.com', { receivedTo: '2026-11-18T10:14:00.000Z' });
+    const reply = await svc.handleApprovals(approveLine(removal.reference), TEAM[0]);
+    const ids = broker.calls[0].params.mailboxes.flatMap(m => m.messages.map(x => x.messageId));
+    expect(ids).toEqual(['AAMkAG-reporter']);
+    expect(reply.body.join('\n')).toContain('3 message(s) were not attempted: the check recorded');
   });
 
   it('a removed size setting in the configuration changes nothing', async () => {
@@ -1060,7 +1081,7 @@ describe('a live removal through CampaignResponseService', () => {
     expect(sentIds.sort()).toEqual(['AAMkAG-1', 'AAMkAG-reporter'].sort());
     const text = reply.body.join('\n');
     expect(text).toContain(
-      '1 message(s) were not attempted: they were proposed by an earlier version of Phishy'
+      '1 message(s) were not attempted: the check recorded for them does not match'
     );
     expect(store.actions.find(a => a.id === removal.id)?.result?.removalOutcome).toMatchObject({
       moved: 2,

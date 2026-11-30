@@ -762,7 +762,7 @@ function describeProposal(
     const basis = scope.live;
     const excluded = basis.excluded
       ? [
-          `${basis.excluded} copy(ies) matched by the lookup but with another sender or subject, or outside the time window: not included in removal`,
+          `${basis.excluded} copy(ies) matched by the lookup but not confirmed to have the reported email's sender, exact subject and arrival time: not included in removal`,
         ]
       : [];
     const all = [...excluded, ...left];

@@ -122,7 +122,7 @@ This is the only way Phishy changes a mailbox. It uses a third function with its
 Two things to know before you rely on it:
 
 - **A live removal is proposed only when Phishy can tie it to one exact reported message.** That needs the original-message lookup (stage 3) and a report made by forwarding from a mail client that names the forwarded message in its headers, as Outlook does. Other incidents still get a dry-run proposal. Test the clients your staff use, including the Report button, before expecting a live proposal from them.
-- **What moves is every copy from the same sender, with exactly the same subject, that arrived within 60 minutes of the reported one.** That covers a wave sent as many separate messages. It would also take a genuine email from that sender with the identical subject in that hour, so approvers should read the count and times in the proposal.
+- **What moves is every copy from the same sender, with exactly the same subject, that arrived within 60 minutes of the reported one (the default; `sameMessageSpreadMinutes`).** That covers a wave sent as many separate messages. It would also take a genuine email from that sender with the identical subject in that hour, so approvers should read the count and times in the proposal.
 
 **Test.** The rehearsal in step 3 is the test. Do it on a non-production deployment if you have one.
 
