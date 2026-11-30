@@ -189,6 +189,18 @@ describe('forwarded header blocks (forwarded.blocks.ts)', () => {
     );
   });
 
+  it('matches a block with no To line (the original had every recipient in Bcc)', () => {
+    const block =
+      'From: Sender <sender@example.com>\r\nSent: Monday, June 1, 2026 9:00 AM\r\nSubject: Quote';
+    expect(outlookHeaderBlock(`note\r\n____\r\n${block}\r\n\r\nbody`)).toBe(block);
+    expect(
+      outlookHeaderBlock('From: a@example.com\nSent: x\nCc: c@example.com\nSubject: S\n')
+    ).toBe('From: a@example.com\nSent: x\nCc: c@example.com\nSubject: S');
+    // Still needs the Sent/Date line and the Subject line directly after
+    expect(outlookHeaderBlock('From: a@example.com\nhello\nSubject: S\n')).toBeNull();
+    expect(outlookHeaderBlock('From: a@example.com\nSent: x\nhello\nSubject: S\n')).toBeNull();
+  });
+
   it('matches the Cc variant and stops the Subject at a CR', () => {
     expect(
       outlookHeaderBlock(

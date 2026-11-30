@@ -1261,6 +1261,27 @@ describe('EmailParserService', () => {
       expect(headers['Original-Subject']).toBe('Updated payment details');
     });
 
+    it('reads an Outlook block with no To line, far below a long note and signature', () => {
+      const parser = makeParser();
+      const text = [
+        'Is this real?',
+        ...Array.from({ length: 30 }, (_, i) => `Signature line ${i} of the person forwarding it`),
+        '________________________________',
+        'From: Alice Example <alice@example.org>',
+        'Sent: Monday, June 1, 2026 9:00 AM',
+        'Subject: Quarterly report',
+        '',
+        'View attached.',
+      ].join('\r\n');
+
+      const headers = parser.extractForwardedHeaders(text);
+
+      expect(headers['Original-From']).toBe('Alice Example <alice@example.org>');
+      expect(headers['Original-Sent']).toBe('Monday, June 1, 2026 9:00 AM');
+      expect(headers['Original-Subject']).toBe('Quarterly report');
+      expect(headers['Original-To']).toBeUndefined();
+    });
+
     it('should parse Outlook-style From/Sent/To headers', () => {
       const parser = makeParser();
       const text = [

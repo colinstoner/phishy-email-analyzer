@@ -295,6 +295,8 @@ export interface DryRunRemovalOptions {
   timeZone?: string;
   /** Injected for tests; used only when the action carries no approval time */
   now?: () => Date;
+  /** This dry run serves a deployment whose removal mode is live */
+  insideLive?: boolean;
 }
 
 /**
@@ -308,8 +310,10 @@ export class DryRunRemovalExecutor implements RemovalExecutor {
   readonly changesMailboxes = false;
   private readonly timeZone: string;
   private readonly now: () => Date;
+  private readonly insideLive: boolean;
 
   constructor(options: DryRunRemovalOptions = {}) {
+    this.insideLive = options.insideLive ?? false;
     this.timeZone = options.timeZone ?? 'UTC';
     this.now = options.now ?? ((): Date => new Date());
   }
@@ -342,7 +346,10 @@ export class DryRunRemovalExecutor implements RemovalExecutor {
     }
     summary.push(...this.recipientLines(recipients, notOpened));
     summary.push(this.whenLine(action, currentReach));
-    summary.push(WRITE_TIER_NOT_INSTALLED);
+    // Inside a live deployment the service says why this one ran dry
+    summary.push(
+      this.insideLive ? 'No mailbox was changed: this was a dry run.' : WRITE_TIER_NOT_INSTALLED
+    );
     return Promise.resolve({
       executor: this.name,
       dryRun: true,

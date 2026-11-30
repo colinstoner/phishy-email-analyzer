@@ -386,7 +386,7 @@ export class CampaignResponseService {
     this.removalExecutor =
       deps.removalExecutor ?? createRemovalExecutor(deps.config.removal, undefined, dryRunOptions);
     this.dryRunExecutor = this.removalExecutor.changesMailboxes
-      ? new DryRunRemovalExecutor(dryRunOptions)
+      ? new DryRunRemovalExecutor({ ...dryRunOptions, insideLive: true })
       : this.removalExecutor;
   }
 
