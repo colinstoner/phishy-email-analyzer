@@ -2295,6 +2295,37 @@ export class CampaignResponseService {
     }
   }
 
+  /**
+   * Why a qualifying incident has no removal waiting, from the recorded
+   * state only: never a claim that the mail is gone unless the write broker
+   * reported it moved.
+   */
+  private whyNoRemoval(actions: ResponseAction[]): string {
+    const last = [...actions]
+      .reverse()
+      .find(a => a.type === 'remove_messages' && a.status === 'completed' && a.result);
+    const o = last?.result?.removalOutcome;
+    if (!last || !o) {
+      return "The incident's lookups found no copy that matches the reported email's sender, exact subject and arrival time, so there is nothing Phishy may move.";
+    }
+    const left = o.mismatch + o.notAllowed + o.error + o.notAttempted + o.unknown;
+    const parts = [
+      `${o.moved} moved to Deleted Items`,
+      `${o.alreadyDeleted} already in Deleted Items`,
+      `${o.notFound} no longer found`,
+      ...(o.mismatch ? [`${o.mismatch} refused as not matching`] : []),
+      ...(o.notAllowed ? [`${o.notAllowed} refused by the write broker's mailbox allowlist`] : []),
+      ...(o.error + o.notAttempted + o.unknown
+        ? [`${o.error + o.notAttempted + o.unknown} failed, not attempted or of unknown outcome`]
+        : []),
+    ];
+    return `The removal approved by ${last.approvedBy ?? 'the security team'}${this.actionAt(last)} already covered these copies: ${parts.join(', ')}.${
+      left > 0
+        ? ' The copies it did not move are still in those mailboxes: handle them by hand (see that approval reply for the mailboxes).'
+        : ''
+    }`;
+  }
+
   private async onConfirmed(analysisId: string, by: string): Promise<string | undefined> {
     try {
       const found = await this.store.getIncidentForAnalysis(analysisId);
@@ -2340,11 +2371,10 @@ export class CampaignResponseService {
         ],
         forceApprove: incident.trigger === 'fanout_scan' && incident.reportCount === 0,
       });
-      const removal = (await this.store.listActions(incident.id)).find(
-        a => a.type === 'remove_messages' && a.status === 'proposed'
-      );
+      const actions = await this.store.listActions(incident.id);
+      const removal = actions.find(a => a.type === 'remove_messages' && a.status === 'proposed');
       if (!removal) {
-        return `${confirmed} No removal is proposed: there are no remaining copies to move (they were already removed or deleted).`;
+        return `${confirmed} No new removal is proposed. ${this.whyNoRemoval(actions)}`;
       }
       if (!sent) {
         return `${confirmed} A removal is proposed, but the incident update could not be sent (see the logs). Reply "confirmed phishing" again to resend it.`;

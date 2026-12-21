@@ -1295,6 +1295,18 @@ describe('a live removal through CampaignResponseService', () => {
     expect(sent[sent.length - 1].text).toContain(`APPROVE REMOVAL ${reference}`);
   });
 
+  it('after a removal that left copies refused, a repeated confirmation reports the outcome, not that the mail is gone', async () => {
+    const { service: svc, store } = service({ decide: () => 'not_allowed' });
+    await svc.handleCampaignReport(campaignReport([recipient(1)]));
+    store.analyses.set('analysis-1', store.incidents[0].campaignSignature);
+    await svc.handleApprovals(approveLine(removals(store)[0].reference), TEAM[0]);
+    const line = await svc.onVerdict('analysis-1', 'confirmed_phishing', TEAM[0]);
+    expect(line).toContain('No new removal is proposed');
+    expect(line).toContain("refused by the write broker's mailbox allowlist");
+    expect(line).toContain('still in those mailboxes');
+    expect(line).not.toMatch(/already removed or deleted/);
+  });
+
   it('a later suspicious report never downgrades a malicious incident', async () => {
     const { service: svc, store, advance } = service();
     await svc.handleCampaignReport(campaignReport([recipient(1)]));
