@@ -330,7 +330,7 @@ export function buildEmployeeWarning(
 /**
  * The notice to someone whose copy was actually removed from their mailbox
  * (moved to Deleted Items) by an approved removal. Sent only for removals a
- * real write tier reports per mailbox; the dry run never causes one.
+ * write broker reports per mailbox.
  */
 export function buildRemovalNotice(context: Omit<WarningContext, 'warnedCount'>): RenderedEmail {
   const subject = quotedSubject(context.summary);
@@ -449,10 +449,10 @@ export interface IncidentEmailContext {
   commandsEnabled: boolean;
   timeZone: string;
   /**
-   * Approving a removal moves the copies to Deleted Items (the live removal
-   * executor is configured) rather than running the dry run
+   * This deployment removes, but this incident does not qualify yet: why.
+   * Shown as its own callout, with what would make it qualify.
    */
-  liveRemoval?: boolean;
+  removalNotOffered?: LiveUnavailableReason;
 }
 
 /**
@@ -713,7 +713,6 @@ export function approvalLine(action: ResponseAction): string {
 
 function describeProposal(
   action: ResponseAction,
-  liveRemoval = false,
   timeZone = 'UTC'
 ): {
   title: string;
@@ -772,26 +771,30 @@ function describeProposal(
       ...(all.length ? { notIncluded: all.join(', ') } : {}),
     };
   }
-  const notLive =
-    liveRemoval && scope.liveUnavailable ? ` ${LIVE_UNAVAILABLE[scope.liveUnavailable]}` : '';
+  // Never proposed now (see `respond`): an earlier version's dry-run scope
   return {
-    title: 'Remove remaining copies from mailboxes (dry run)',
-    does: `re-checks the ${scope.messageCount} copy(ies) in ${scope.mailboxes.length} mailbox(es) that the blast-radius lookup matched for this incident and replies with what a removal would do. No mailbox is changed: ${
-      liveRemoval ? 'this removal is a dry run.' : 'removal is set to dry run in this deployment.'
-    }${notLive}`,
-    ...(left.length ? { notIncluded: left.join(', ') } : {}),
+    title: 'Remove remaining copies from mailboxes (cannot be approved)',
+    does: 'nothing: this was proposed as a dry run by an earlier version of Phishy, and dry runs no longer exist. No mail would be moved.',
   };
 }
 
-/** Why a live deployment proposes only a dry run for this incident */
-const LIVE_UNAVAILABLE: Record<LiveUnavailableReason, string> = {
-  no_anchor:
-    "A live removal is not proposed for this incident: Phishy has not found the reported email in a reporter's own mailbox and confirmed that the reporter forwarded it (the original-message lookup is off or found nothing, the report came through the Report button, or the reporter's copy could not be matched), so the copies the lookup matched cannot be proven to be the same email.",
-  not_malicious:
-    'A live removal is not proposed for this incident: its verdict is not malicious (phishing, BEC or malware delivery).',
-  no_reports:
-    'A live removal is not proposed for this incident: nobody has reported it yet, so there is no verdict and no reported email to anchor on.',
+/** Why a deployment that removes offers no removal for this incident, and what would change that */
+const REMOVAL_NOT_OFFERED: Record<LiveUnavailableReason, string[]> = {
+  no_reports: [
+    "Nobody has reported this email yet. Phishy only removes copies once it has found a reported copy in a reporter's own mailbox, so that it can prove the other copies are the same email.",
+    "To get a removal: have one recipient forward the email to Phishy with Outlook's Forward button (not as an attachment, not with the Report button, and with the subject left as it is). Phishy proposes the removal as soon as that report qualifies.",
+  ],
+  not_malicious: [
+    'The verdict so far is not phishing, BEC or malware delivery, and nobody on the security team has confirmed it.',
+    'To get a removal: reply to this email with the line "confirmed phishing". Phishy then proposes the removal at once (if it has confirmed a reported copy; otherwise it says what is still missing).',
+  ],
+  no_anchor: [
+    "Phishy has not yet found a reported copy in a reporter's own mailbox and confirmed that they forwarded it, so it cannot prove the other copies are the same email. This happens when the email was forwarded as an attachment, sent with the Report button, or forwarded with its subject or sent time stripped.",
+    "To get a removal: have one recipient forward the email to Phishy with Outlook's Forward button (not as an attachment, not with the Report button, and with the subject left as it is). Phishy proposes the removal as soon as that report arrives.",
+  ],
 };
+
+export const REMOVAL_NOT_OFFERED_HEADING = 'Removal not offered: no mail will be moved yet';
 
 /**
  * What a live removal rests on, in the approver's words: how many copies,
@@ -857,11 +860,7 @@ function proposals(context: IncidentEmailContext): Proposals {
     intro = `Reply to this email with the line shown, on a line of its own. Each approval is good until ${displayTime(expiry.toISOString(), context.timeZone) ?? expiry.toISOString()} and applies to this incident only.${context.proposed.some(a => a.type === 'send_warning') ? ' For the warning only, a reply to this email with just the two words "approve warning" also works.' : ''}`;
   }
   const items: Proposals['items'] = context.proposed.map(action => {
-    const { title, does, notIncluded } = describeProposal(
-      action,
-      context.liveRemoval === true,
-      context.timeZone
-    );
+    const { title, does, notIncluded } = describeProposal(action, context.timeZone);
     return {
       title,
       reply: approvalLine(action),
@@ -972,7 +971,15 @@ function decisionStatus(context: IncidentEmailContext): string[] {
  * did, the proposed actions with their exact reply lines; then the attack,
  * the timeline and the recipient evidence.
  */
-export function buildIncidentEmail(context: IncidentEmailContext): RenderedEmail {
+export function buildIncidentEmail(input: IncidentEmailContext): RenderedEmail {
+  // Only a live removal can be approved: a dry-run scope an earlier version
+  // stored is never offered (the service withdraws it; this is the backstop)
+  const context: IncidentEmailContext = {
+    ...input,
+    proposed: input.proposed.filter(
+      action => action.scope.kind !== 'remove_messages' || action.scope.mode === 'live'
+    ),
+  };
   const incident = context.incident;
   const verdict = describeVerdict(incident.summary.verdict);
   const tone: Tone = verdict.tone === 'safe' ? 'caution' : verdict.tone;
@@ -1013,6 +1020,21 @@ export function buildIncidentEmail(context: IncidentEmailContext): RenderedEmail
   rows.push(block(`${heading('Proposed actions')}${paragraph(proposed.intro)}`, { bottom: 12 }));
   for (const card of proposalHtml(proposed)) {
     rows.push(block(card, { bottom: 12 }));
+  }
+  const notOffered = context.removalNotOffered
+    ? REMOVAL_NOT_OFFERED[context.removalNotOffered]
+    : undefined;
+  if (notOffered) {
+    rows.push(
+      block(
+        callout({
+          tone: 'caution',
+          title: REMOVAL_NOT_OFFERED_HEADING,
+          lines: notOffered,
+        }),
+        { bottom: 12 }
+      )
+    );
   }
   if (falsePositive) {
     rows.push(
@@ -1069,6 +1091,7 @@ export function buildIncidentEmail(context: IncidentEmailContext): RenderedEmail
       done.map(line => `- ${line}`)
     ),
     ...textSection('Proposed actions', proposalText(proposed)),
+    ...textSection(REMOVAL_NOT_OFFERED_HEADING, notOffered ?? []),
     ...textSection(
       FALSE_POSITIVE_HEADING,
       falsePositive

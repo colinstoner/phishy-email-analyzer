@@ -162,17 +162,24 @@ const CampaignResponseConfigSchema = z.object({
   maxRemovalMailboxes: z.number().int().min(1).max(5000).default(500),
   maxRemovalMessages: z.number().int().min(1).max(10000).default(1000),
   /**
-   * How an approved removal is carried out. `dry_run` (the default): it is
-   * re-checked and reported, and no mailbox is changed. `live`: the approved
-   * copies are moved to Deleted Items by the separate Graph write broker
-   * (`writeBrokerFunctionName`), which holds its own credential and has its
-   * own kill switch. `live` without a usable function name runs the dry run
-   * and logs why. Either way a removal needs the exact `APPROVE REMOVAL <ref>`
-   * reply; it is never automatic.
+   * Whether Phishy offers to remove copies from mailboxes. `off` (the
+   * default): no removal is ever proposed. `live`: when an incident
+   * qualifies (a malicious verdict and a confirmed anchor), Phishy proposes
+   * a removal, and approving it moves the approved copies to Deleted Items
+   * through the separate Graph write broker (`writeBrokerFunctionName`),
+   * which holds its own credential and has its own kill switch. There is no
+   * dry run: an incident that does not qualify gets no removal proposal,
+   * and the incident email says why and what would make it qualify. `live`
+   * without a usable function name proposes nothing and logs why. A removal
+   * always needs the exact `APPROVE REMOVAL <ref>` reply; it is never
+   * automatic. `dry_run`, the old default, is read as `off`.
    */
   removal: z
     .object({
-      mode: z.enum(['dry_run', 'live']).default('dry_run'),
+      mode: z.preprocess(
+        value => (value === 'dry_run' ? 'off' : value),
+        z.enum(['off', 'live']).default('off')
+      ),
       /** Name or ARN of the Graph write broker function (used only in `live` mode) */
       writeBrokerFunctionName: z.string().max(170).optional(),
       /**

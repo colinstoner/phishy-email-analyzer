@@ -16,12 +16,14 @@
  *    default) or at once (`auto`); the people who reported it are not
  *    warned; the distribution list gets its broadcast as before
  *    (`distributionWarning: auto`) unless the operator changes that;
- * 3. "remove remaining copies" is proposed with a scope of exact message IDs
- *    per mailbox; approving it runs a DRY RUN by default. With
- *    `campaignResponse.removal.mode: live` (and the separate Graph write
- *    broker deployed and enabled) it moves the approved copies to Deleted
- *    Items; the executor reports each mailbox it removed a copy from, and
- *    each of those people gets the removal notice; with the dry run, nobody does;
+ * 3. with `campaignResponse.removal.mode: live` (and the separate Graph
+ *    write broker deployed and enabled), "remove remaining copies" is
+ *    proposed once the incident qualifies (a malicious verdict, or the
+ *    security team's confirmation, and a confirmed anchor), with a scope of
+ *    exact message IDs per mailbox; approving it moves the approved copies
+ *    to Deleted Items, and each person whose copy was moved gets the removal
+ *    notice. There is no dry run: until the incident qualifies, no removal
+ *    is offered, and the incident email says why and what would change that;
  * 4. later reports and wider reach update the incident in the same thread,
  *    rate-limited.
  *
@@ -59,7 +61,6 @@ import {
 } from '../../templates/campaign.response.html';
 import { displayTime } from './display';
 import {
-  DryRunRemovalExecutor,
   RemovalExecutor,
   SesWarningExecutor,
   WarningMailer,
@@ -90,7 +91,6 @@ import {
   WarningScope,
 } from './response.types';
 import {
-  computeRemovalScope,
   computeWarningScope,
   firstDelivery,
   isEmptyScope,
@@ -359,12 +359,33 @@ function removalFinished(action: ResponseAction): boolean {
   );
 }
 
-function actionTitle(type: ResponseActionType, liveRemoval = false): string {
+function actionTitle(type: ResponseActionType): string {
   return type === 'send_warning'
     ? 'targeted warning'
-    : liveRemoval
-      ? 'removal of remaining copies (moves them to Deleted Items)'
-      : 'removal of remaining copies (dry run)';
+    : 'removal of remaining copies (moves them to Deleted Items)';
+}
+
+/** Why no removal is offered, for a command reply (the incident email has the full text) */
+const REMOVAL_BLOCKER: Record<LiveUnavailableReason, string> = {
+  no_reports: 'nobody has reported it yet.',
+  not_malicious: 'the verdict is not malicious.',
+  no_anchor:
+    "Phishy has not found a reported copy in a reporter's own mailbox. Have a recipient forward it to Phishy with Outlook's Forward button (not as an attachment, subject left as it is).",
+};
+
+/** What `removalScope` decided: a live scope to propose, or why none is offered */
+type RemovalPlan =
+  | { scope: RemovalScope }
+  | { notOffered: LiveUnavailableReason }
+  /** This deployment does not remove (mode off, or no write broker) */
+  | undefined;
+
+/** A malicious model verdict, or the security team's confirmation */
+function maliciousOrConfirmed(summary: IncidentSummary): boolean {
+  return (
+    summary.teamConfirmedBy !== undefined ||
+    MALICIOUS_VERDICTS.includes(summary.verdict as ThreatVerdict)
+  );
 }
 
 export class CampaignResponseService {
@@ -372,22 +393,16 @@ export class CampaignResponseService {
   private readonly now: () => Date;
   private readonly newReference: () => string;
   private readonly warningExecutor: SesWarningExecutor;
-  private readonly removalExecutor: RemovalExecutor;
-  /** Always available: a dry-run proposal is carried out as a dry run, whatever the deployment */
-  private readonly dryRunExecutor: RemovalExecutor;
+  /** Undefined when this deployment does not remove: then no removal is ever proposed */
+  private readonly removalExecutor: RemovalExecutor | undefined;
 
   constructor(private readonly deps: CampaignResponseDeps) {
     this.store = deps.store;
     this.now = deps.now ?? ((): Date => new Date());
     this.newReference = deps.newReference ?? ((): string => generateReference());
     this.warningExecutor = new SesWarningExecutor(deps.mailer);
-    const dryRunOptions = { timeZone: deps.config.timeZone, now: this.now };
-    // The dry run unless the operator chose `live` and named a write broker
-    this.removalExecutor =
-      deps.removalExecutor ?? createRemovalExecutor(deps.config.removal, undefined, dryRunOptions);
-    this.dryRunExecutor = this.removalExecutor.changesMailboxes
-      ? new DryRunRemovalExecutor({ ...dryRunOptions, insideLive: true })
-      : this.removalExecutor;
+    // Only when the operator chose `live` and named a write broker
+    this.removalExecutor = deps.removalExecutor ?? createRemovalExecutor(deps.config.removal);
   }
 
   private get config(): CampaignResponseConfig {
@@ -403,37 +418,39 @@ export class CampaignResponseService {
   }
 
   /**
-   * The removal to propose. A LIVE scope only when this deployment removes
-   * live AND the incident has reports, a malicious verdict and a confirmed
-   * anchor; it then names only copies with the anchor's sender and exact
-   * subject that arrived within the spread of it. Anything
-   * else is the dry-run scope, which in a live deployment says why it is not
-   * live. The mode is part of the scope, so of what the reference approves.
+   * The removal to propose: always a LIVE scope, and only when this
+   * deployment removes AND the incident has reports, a malicious verdict (or
+   * the security team's confirmation) and a confirmed anchor; it then names
+   * only copies with the anchor's sender and exact subject that arrived
+   * within the spread of it. Otherwise no removal is offered, and the reason
+   * goes in the incident email with what would change it. There is no dry
+   * run. The mode is part of the scope, so of what the reference approves.
    */
-  private removalScope(incident: CampaignIncident): RemovalScope {
+  private removalScope(incident: CampaignIncident): RemovalPlan {
+    if (!this.removalExecutor) {
+      return undefined;
+    }
+    const anchor = incident.summary.removalAnchor;
+    if (incident.reportCount === 0) {
+      return { notOffered: 'no_reports' };
+    }
+    if (!maliciousOrConfirmed(incident.summary)) {
+      return { notOffered: 'not_malicious' };
+    }
+    if (!anchor) {
+      return { notOffered: 'no_anchor' };
+    }
     const limits = {
       maxMailboxes: this.config.maxRemovalMailboxes,
       maxMessages: this.config.maxRemovalMessages,
     };
-    if (!this.removalExecutor.changesMailboxes) {
-      return computeRemovalScope(incident.reach, limits);
-    }
-    const anchor = incident.summary.removalAnchor;
-    const why: LiveUnavailableReason | undefined =
-      incident.reportCount === 0
-        ? 'no_reports'
-        : !MALICIOUS_VERDICTS.includes(incident.summary.verdict as ThreatVerdict)
-          ? 'not_malicious'
-          : !anchor
-            ? 'no_anchor'
-            : undefined;
-    if (why || !anchor) {
-      return {
-        ...computeRemovalScope(incident.reach, limits),
-        liveUnavailable: why ?? 'no_anchor',
-      };
-    }
-    return computeLiveRemovalScope(incident.reach, limits, anchor, this.liveRules);
+    return { scope: computeLiveRemovalScope(incident.reach, limits, anchor, this.liveRules) };
+  }
+
+  /** Could a live removal be proposed for this incident (whether or not copies remain)? */
+  private qualifiesForRemoval(incident: CampaignIncident): boolean {
+    const plan = this.removalScope(incident);
+    return plan !== undefined && 'scope' in plan;
   }
 
   /** This report's anchor, when it supplies a confirmed one (logged by fixed word only) */
@@ -520,12 +537,28 @@ export class CampaignResponseService {
       (input.emailData.subject ?? '').replace(FORWARD_PREFIX, '').trim();
     const nowIso = this.now().toISOString();
     const anchor = previous?.removalAnchor ?? this.anchorOf(input);
+    // A malicious verdict, once the incident has one, is never downgraded by
+    // a later report's (say a `suspicious` one): the strongest assessment so
+    // far stands. A false positive closes the incident instead.
+    const keepPrevious =
+      previous !== undefined &&
+      MALICIOUS_VERDICTS.includes(previous.verdict as ThreatVerdict) &&
+      !MALICIOUS_VERDICTS.includes(input.risk.verdict as ThreatVerdict);
+    const risk = keepPrevious
+      ? {
+          verdict: previous.verdict,
+          riskScore: previous.riskScore,
+          riskLevel: previous.riskLevel,
+          confidence: previous.confidence,
+          confidenceBasis: previous.confidenceBasis,
+        }
+      : input.risk;
     return {
-      verdict: input.risk.verdict,
-      riskScore: input.risk.riskScore,
-      riskLevel: input.risk.riskLevel,
-      ...(input.risk.confidence ? { confidence: input.risk.confidence } : {}),
-      ...(input.risk.confidenceBasis ? { confidenceBasis: input.risk.confidenceBasis } : {}),
+      verdict: risk.verdict,
+      riskScore: risk.riskScore,
+      riskLevel: risk.riskLevel,
+      ...(risk.confidence ? { confidence: risk.confidence } : {}),
+      ...(risk.confidenceBasis ? { confidenceBasis: risk.confidenceBasis } : {}),
       reasons: [...(input.analysis.indicators ?? []), ...input.risk.reasons].slice(0, 5),
       ...(input.analysis.summary ? { lure: input.analysis.summary.slice(0, 1000) } : {}),
       ...(subject
@@ -557,6 +590,7 @@ export class CampaignResponseService {
       ...(previous?.openedOnReach ? { openedOnReach: previous.openedOnReach } : {}),
       // The first confirmed anchor is kept; a later report never replaces it
       ...(anchor ? { removalAnchor: anchor } : {}),
+      ...(previous?.teamConfirmedBy ? { teamConfirmedBy: previous.teamConfirmedBy } : {}),
     };
   }
 
@@ -668,13 +702,10 @@ export class CampaignResponseService {
         delete summary.removalAnchor;
       }
     }
-    // This report gave the incident its anchor, on a deployment that removes
-    // live: a live removal can be proposed for the first time
-    const anchored =
-      this.removalExecutor.changesMailboxes &&
-      !stored.summary.removalAnchor &&
-      summary.removalAnchor !== undefined;
     const incident: CampaignIncident = { ...stored, reach, summary, reportCount };
+    // This report made the incident qualify for removal (its anchor, or its
+    // malicious verdict): a removal can be proposed for the first time
+    const qualified = this.qualifiesForRemoval(incident) && !this.qualifiesForRemoval(stored);
     if (stored.summary.openedOnReach && input.match.shouldAlert && input.campaign.id) {
       // The reach-opened incident has now crossed the report-count threshold
       // too: record it as the report-count trigger would have
@@ -705,9 +736,9 @@ export class CampaignResponseService {
         'A second person has reported it, so actions set to send automatically are no longer held for approval.'
       );
     }
-    if (anchored) {
+    if (qualified) {
       changes.push(
-        "Phishy has now confirmed the reported email in a reporter's own mailbox, so a live removal can be proposed."
+        'This incident now qualifies for removal of the remaining copies, so a removal is proposed below.'
       );
     }
     if (changes.length === 0) {
@@ -718,10 +749,10 @@ export class CampaignResponseService {
     // An incident whose first email has not gone yet (a report racing the one
     // that opened it) counts from its creation, so it is not emailed twice
     const last = (incident.lastUpdateSentAt ?? incident.createdAt).getTime();
-    if (!released && !anchored && this.now().getTime() - last < intervalMs) {
+    if (!released && !qualified && this.now().getTime() - last < intervalMs) {
       // Folded into the next update; proposals are not changed without one.
       // A release is never deferred: it is decided on this transition only.
-      // Nor is the first anchor: it happens once per incident, and the
+      // Nor is qualifying for removal: it happens once per incident, and the
       // removal it allows should not wait out the interval
       return 'update_deferred';
     }
@@ -960,14 +991,9 @@ export class CampaignResponseService {
       }
       if (
         type === 'remove_messages' &&
-        existing.some(
-          a =>
-            a.type === type &&
-            (a.status === 'dry_run_completed' || removalFinished(a)) &&
-            a.scopeHash === hash
-        )
+        existing.some(a => a.type === type && removalFinished(a) && a.scopeHash === hash)
       ) {
-        return undefined; // that exact scope was already dry-run, or fully carried out
+        return undefined; // that exact scope was already fully carried out
       }
       for (const cancelled of await this.store.cancelProposed(incident.id, type)) {
         await this.store.appendAudit({
@@ -1114,8 +1140,16 @@ export class CampaignResponseService {
     }
 
     const removal = this.removalScope(incident);
-    if (!isEmptyScope(removal)) {
-      await this.propose(incident, 'remove_messages', removal, 'approve', actions);
+    let removalNotOffered: LiveUnavailableReason | undefined;
+    if (removal && 'scope' in removal) {
+      if (!isEmptyScope(removal.scope)) {
+        await this.propose(incident, 'remove_messages', removal.scope, 'approve', actions);
+      }
+    } else {
+      removalNotOffered = removal?.notOffered;
+      // A removal still proposed from before (an earlier version's dry run,
+      // or a deployment no longer live) can no longer be approved: withdraw it
+      await this.withdrawRemovals(incident, 'removal_not_live');
     }
 
     const current = await this.store.listActions(incident.id);
@@ -1137,12 +1171,28 @@ export class CampaignResponseService {
       notes,
       changes: options.changes,
       ...(idleReason ? { idleReason } : {}),
+      ...(removalNotOffered ? { removalNotOffered } : {}),
     });
 
     if (auto?.scope.kind === 'send_warning') {
       await this.runWarning(incident, auto, auto.scope, options.getRemainingMs);
     }
     return sent;
+  }
+
+  /** Cancel the incident's proposed removals that could only run as a dry run */
+  private async withdrawRemovals(incident: CampaignIncident, reason: string): Promise<number> {
+    const cancelled = await this.store.cancelProposed(incident.id, 'remove_messages');
+    for (const action of cancelled) {
+      await this.store.appendAudit({
+        incidentId: incident.id,
+        actionId: action.id,
+        event: 'action_cancelled',
+        actor: PHISHY,
+        detail: { reason },
+      });
+    }
+    return cancelled.length;
   }
 
   private autoLine(scope: WarningScope): string {
@@ -1406,6 +1456,7 @@ export class CampaignResponseService {
       notes: string[];
       changes?: string[];
       idleReason?: string;
+      removalNotOffered?: LiveUnavailableReason;
     }
   ): Promise<boolean> {
     const team = this.deps.securityTeam;
@@ -1424,7 +1475,7 @@ export class CampaignResponseService {
       ...(content.idleReason ? { idleReason: content.idleReason } : {}),
       commandsEnabled: this.deps.commandsEnabled,
       timeZone: this.config.timeZone,
-      liveRemoval: this.removalExecutor.changesMailboxes,
+      ...(content.removalNotOffered ? { removalNotOffered: content.removalNotOffered } : {}),
     });
     let result: EmailSendResult;
     try {
@@ -1803,6 +1854,12 @@ export class CampaignResponseService {
     if (action.expiresAt <= this.now()) {
       return this.expired(action, incident, approver);
     }
+    if (
+      action.scope.kind === 'remove_messages' &&
+      (action.scope.mode !== 'live' || !this.removalExecutor)
+    ) {
+      return this.notLive(action, incident, approver);
+    }
 
     const approved = await this.store.approveAction(action.id, approver);
     if (!approved) {
@@ -1836,15 +1893,40 @@ export class CampaignResponseService {
   }
 
   /**
-   * Carry out an approved removal in the mode it was PROPOSED in, never a
-   * wider one: a dry-run proposal runs as a dry run even when this
-   * deployment is now live, and a live proposal runs as a dry run when this
-   * deployment is no longer live. Either way the reply says which.
-   *
-   * After a live executor has run, mailboxes may have changed: its real
-   * result is persisted first, and a failure to record it (or to send the
-   * notices) never overwrites that result or tells the approver something
-   * that did not happen.
+   * A removal that cannot move anything: proposed as a dry run by an earlier
+   * version, or this deployment no longer removes. Nothing is approved or
+   * run; the proposal is withdrawn and the reply says, in its headline, that
+   * no mail was moved.
+   */
+  private async notLive(
+    action: ResponseAction,
+    incident: CampaignIncident,
+    approver: string
+  ): Promise<{ acted: boolean; body: string[]; movedNothing?: boolean }> {
+    await this.reject(action, incident.id, 'not_live', approver);
+    await this.withdrawRemovals(incident, 'removal_not_live');
+    const why = this.removalExecutor
+      ? `It was proposed as a dry run by an earlier version of Phishy. Dry runs no longer exist, so it was withdrawn. ${
+          this.qualifiesForRemoval(incident)
+            ? 'This incident qualifies for removal: the next incident update proposes it.'
+            : 'A removal is proposed in an incident update as soon as this incident qualifies; the update says what is missing.'
+        }`
+      : 'This deployment does not remove email from mailboxes (campaignResponse.removal.mode is not live, or no Graph write broker is configured), so it was withdrawn.';
+    return {
+      acted: false,
+      movedNothing: true,
+      body: [
+        `NO MAIL WAS MOVED. ${action.reference} (incident ${incident.reference}) cannot remove anything.`,
+        why,
+      ],
+    };
+  }
+
+  /**
+   * Carry out an approved live removal. After the executor has run,
+   * mailboxes may have changed: its real result is persisted first, and a
+   * failure to record it (or to send the notices) never overwrites that
+   * result or tells the approver something that did not happen.
    */
   private async runRemoval(
     incident: CampaignIncident,
@@ -1853,82 +1935,64 @@ export class CampaignResponseService {
     approver: string,
     getRemainingMs?: () => number | undefined
   ): Promise<{ acted: boolean; body: string[]; movedNothing?: boolean }> {
-    const proposedLive = scope.mode === 'live';
-    const live = proposedLive && this.removalExecutor.changesMailboxes;
-    const executor = live ? this.removalExecutor : this.dryRunExecutor;
+    const executor = this.removalExecutor;
+    if (!executor || scope.mode !== 'live') {
+      // `approve` refuses these before approving; never run anything else
+      return this.notLive(approved, incident, approver);
+    }
     // Both codes labelled: the incident's reference, and this action's own
-    const heading = `Approved: ${actionTitle(approved.type, live)} for incident reference ${incident.reference} (action reference ${approved.reference}).`;
-    const modeNote = proposedLive
-      ? live
-        ? []
-        : [
-            'This removal was proposed as a live removal, but this deployment is now set to dry run (campaignResponse.removal.mode), so it ran as a dry run. Nothing was moved.',
-          ]
-      : this.removalExecutor.changesMailboxes
-        ? [
-            'This removal was proposed as a dry run, so it ran as a dry run and moved nothing, although this deployment can now remove live. A live removal is proposed in a later incident update when the incident qualifies.',
-          ]
-        : [];
+    const heading = `Approved: ${actionTitle(approved.type)} for incident reference ${incident.reference} (action reference ${approved.reference}).`;
 
     let executed: ActionResult;
     try {
       executed = await executor.execute(approved, scope, incident.reach, { getRemainingMs });
     } catch (error) {
-      // Neither executor throws; if one ever did, say what that means
+      // The executor does not throw; if it ever did, say what that means
       logger.error('Removal executor failed', {
         incidentId: incident.id,
         actionId: approved.id,
-        live,
         error: error instanceof Error ? error.name : 'unknown',
       });
-      const summary = live
-        ? 'The removal could not be completed. Some copies may have been moved to Deleted Items, and nobody was sent a removal notice. Check the write broker log for this action.'
-        : 'The dry run could not be completed. No mailbox was changed.';
+      const summary =
+        'The removal could not be completed. Some copies may have been moved to Deleted Items, and nobody was sent a removal notice. Check the write broker log for this action.';
       await this.store
         .finishAction(approved.id, 'failed', {
           executor: executor.name,
-          dryRun: !live,
+          dryRun: false,
           summary: [summary],
         })
         .catch(() => undefined);
-      return { acted: false, body: [heading, ...modeNote, summary] };
+      return { acted: false, body: [heading, summary] };
     }
 
-    // Only a real removal that reports what it changed sends notices; the
-    // dry run never does. `sendRemovalNotices` never throws.
-    const result = executed.dryRun
-      ? executed
-      : await this.sendRemovalNotices(incident, approved, scope, executed, getRemainingMs);
-    const body = [heading, ...modeNote, ...result.summary];
-    // A live removal that moved nothing (refused, nothing left to move): the
+    // Only the people whose copy was actually moved get a notice.
+    // `sendRemovalNotices` never throws.
+    const result = await this.sendRemovalNotices(
+      incident,
+      approved,
+      scope,
+      executed,
+      getRemainingMs
+    );
+    const body = [heading, ...result.summary];
+    // A removal that moved nothing (refused, nothing left to move): the
     // reply's headline says so instead of reading as a removal carried out
-    const movedNothing = !result.dryRun && (result.removalOutcome?.moved ?? 0) === 0;
+    const movedNothing = (result.removalOutcome?.moved ?? 0) === 0;
 
     try {
-      await this.store.finishAction(
-        approved.id,
-        result.dryRun ? 'dry_run_completed' : 'completed',
-        result
-      );
+      await this.store.finishAction(approved.id, 'completed', result);
       await this.store.appendAudit({
         incidentId: incident.id,
         actionId: approved.id,
-        event: result.dryRun ? 'action_dry_run' : 'action_executed',
+        event: 'action_executed',
         actor: approver,
         detail: {
           executor: result.executor,
-          ...(proposedLive && !live ? { proposedLive: true } : {}),
-          ...(result.wouldRemove ?? {}),
           ...(result.removalOutcome ?? {}),
-          ...(result.removalRecipients ? { recipients: result.removalRecipients } : {}),
-          ...(result.dryRun
-            ? {}
-            : {
-                removedMailboxes: result.removed?.length ?? 0,
-                notified: result.notified?.length ?? 0,
-                noticesFailed: result.noticesFailed ?? 0,
-                noticesNotSentForTime: result.noticesNotSentForTime ?? 0,
-              }),
+          removedMailboxes: result.removed?.length ?? 0,
+          notified: result.notified?.length ?? 0,
+          noticesFailed: result.noticesFailed ?? 0,
+          noticesNotSentForTime: result.noticesNotSentForTime ?? 0,
         },
       });
     } catch (error) {
@@ -1938,7 +2002,6 @@ export class CampaignResponseService {
         incidentId: incident.id,
         actionId: approved.id,
         executor: result.executor,
-        dryRun: result.dryRun,
         ...(result.removalOutcome ?? {}),
         removedMailboxes: result.removed?.length ?? 0,
         notified: result.notified?.length ?? 0,
@@ -2141,7 +2204,7 @@ export class CampaignResponseService {
       displayTime(action.expiresAt.toISOString(), this.config.timeZone) ??
       action.expiresAt.toISOString();
     const actions = await this.store.listActions(incident.id);
-    let scope: ActionScope;
+    let scope: ActionScope | undefined;
     if (action.type === 'send_warning') {
       const modes = this.modes(incident, true);
       scope = this.warningScope(
@@ -2151,11 +2214,14 @@ export class CampaignResponseService {
         modes.distribution !== 'off'
       );
     } else {
-      scope = this.removalScope(incident);
+      // Only ever a live removal again; none when the incident no longer qualifies
+      const plan = this.removalScope(incident);
+      scope = plan && 'scope' in plan ? plan.scope : undefined;
     }
-    const fresh = isEmptyScope(scope)
-      ? undefined
-      : await this.propose(incident, action.type, scope, 'approve', actions);
+    const fresh =
+      !scope || isEmptyScope(scope)
+        ? undefined
+        : await this.propose(incident, action.type, scope, 'approve', actions);
     if (!fresh) {
       return {
         acted: false,
@@ -2181,16 +2247,18 @@ export class CampaignResponseService {
 
   /**
    * A security-team verdict on an analysis. A false positive closes the
-   * campaign's incident and cancels its proposed actions. Returns a line for
-   * the command reply, or undefined. Never throws.
+   * campaign's incident and cancels its proposed actions. A confirmation
+   * counts as a malicious verdict for removal: when that makes the incident
+   * qualify, an update proposing the removal is sent at once. Returns a line
+   * for the command reply, or undefined. Never throws.
    */
   async onVerdict(
     analysisId: string,
     verdict: 'confirmed_phishing' | 'false_positive',
     by: string
   ): Promise<string | undefined> {
-    if (verdict !== 'false_positive') {
-      return undefined;
+    if (verdict === 'confirmed_phishing') {
+      return this.onConfirmed(analysisId, by.trim().toLowerCase());
     }
     try {
       const incident = await this.store.getIncidentForAnalysis(analysisId);
@@ -2217,6 +2285,50 @@ export class CampaignResponseService {
       return `Incident ${incident.reference} is marked a false positive; ${cancelled.length} proposed action(s) cancelled. No further warning will be sent for it.`;
     } catch (error) {
       logger.warn('Could not apply the verdict to a campaign incident', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return undefined;
+    }
+  }
+
+  private async onConfirmed(analysisId: string, by: string): Promise<string | undefined> {
+    try {
+      const stored = await this.store.getIncidentForAnalysis(analysisId);
+      if (stored?.status !== 'open') {
+        return undefined;
+      }
+      if (stored.summary.teamConfirmedBy) {
+        return `Incident ${stored.reference} was already confirmed as phishing by ${stored.summary.teamConfirmedBy}.`;
+      }
+      const summary: IncidentSummary = { ...stored.summary, teamConfirmedBy: by };
+      await this.store.updateIncident(stored.id, { summary });
+      await this.store.appendAudit({
+        incidentId: stored.id,
+        event: 'incident_confirmed',
+        actor: by,
+        detail: { analysisId },
+      });
+      const incident: CampaignIncident = { ...stored, summary };
+      const plan = this.removalScope(incident);
+      if (!plan) {
+        return `Incident ${incident.reference} is confirmed as phishing.`;
+      }
+      if ('notOffered' in plan) {
+        return `Incident ${incident.reference} is confirmed as phishing. A removal still cannot be offered: ${REMOVAL_BLOCKER[plan.notOffered]}`;
+      }
+      if (this.qualifiesForRemoval(stored)) {
+        return `Incident ${incident.reference} is confirmed as phishing. It already qualified for removal: use the removal line in the latest incident email.`;
+      }
+      await this.respond(incident, {
+        done: [],
+        changes: [
+          `${by} confirmed it as phishing, so a removal of the remaining copies is proposed below.`,
+        ],
+        forceApprove: incident.trigger === 'fanout_scan' && incident.reportCount === 0,
+      });
+      return `Incident ${incident.reference} is confirmed as phishing. A removal of the remaining copies is proposed in an incident update sent just now.`;
+    } catch (error) {
+      logger.warn('Could not apply the confirmation to a campaign incident', {
         error: error instanceof Error ? error.message : String(error),
       });
       return undefined;

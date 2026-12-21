@@ -55,7 +55,7 @@
     "maxRemovalMailboxes": 500,
     "maxRemovalMessages": 1000,
     "removal": {
-      "mode": "dry_run",
+      "mode": "off",
       "sameMessageSpreadMinutes": 60
     },
     "updateIntervalMinutes": 30,

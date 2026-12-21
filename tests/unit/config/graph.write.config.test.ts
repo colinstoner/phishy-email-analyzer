@@ -176,3 +176,18 @@ describe('loadGraphWriteBrokerConfig', () => {
     expect(error.mock.calls.join('\n')).not.toContain(WRITE_SECRET);
   });
 });
+
+describe('campaignResponse.removal.mode', () => {
+  const parse = (mode?: string) =>
+    PhishyConfigSchema.parse({
+      ...BASE,
+      campaignResponse: { enabled: true, ...(mode ? { removal: { mode } } : {}) },
+    }).campaignResponse?.removal?.mode;
+
+  it('is off or live; the removed dry_run is read as off (no removal is proposed)', () => {
+    expect(parse('off')).toBe('off');
+    expect(parse('live')).toBe('live');
+    expect(parse('dry_run')).toBe('off');
+    expect(() => parse('preview')).toThrow();
+  });
+});

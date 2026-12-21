@@ -87,7 +87,7 @@ export const ENV_MAPPINGS: Readonly<Record<string, string>> = {
   PHISHY_CAMPAIGN_RESPONSE_REACH_THRESHOLD: 'campaignResponse.reachThreshold',
   PHISHY_CAMPAIGN_RESPONSE_CLICKED_INSTRUCTIONS: 'campaignResponse.alreadyClickedInstructions',
   PHISHY_CAMPAIGN_RESPONSE_TIME_ZONE: 'campaignResponse.timeZone',
-  // Approved removals: dry_run (default) or live through the Graph write broker
+  // Mailbox removal: off (default) or live through the Graph write broker
   PHISHY_CAMPAIGN_RESPONSE_REMOVAL_MODE: 'campaignResponse.removal.mode',
   PHISHY_GRAPH_WRITE_BROKER_FUNCTION: 'campaignResponse.removal.writeBrokerFunctionName',
   PHISHY_CAMPAIGN_RESPONSE_REMOVAL_SAME_MESSAGE_SPREAD_MINUTES:
@@ -390,6 +390,13 @@ export function ignoredConfigKeyWarnings(
           'campaignResponse.removal.sameMessageSpreadMinutes. Remove it'
       );
     }
+  }
+  if (removal.mode === 'dry_run' || env.PHISHY_CAMPAIGN_RESPONSE_REMOVAL_MODE === 'dry_run') {
+    warnings.push(
+      'campaignResponse.removal.mode (PHISHY_CAMPAIGN_RESPONSE_REMOVAL_MODE) is dry_run, which no ' +
+        'longer exists and is read as off: no removal is proposed. Set it to off, or to live with ' +
+        'the Graph write broker deployed'
+    );
   }
   return warnings;
 }

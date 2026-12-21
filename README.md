@@ -74,7 +74,7 @@ Each is off by default and switched on with its own setting ([feature-flag table
 
 - **Reports** arrive in the security team's inbox as a Cc (or, for malicious verdicts with blast radius on, as their own copy listing who else received the email).
 - **Verdict commands**: reply to a report with "confirmed phishing" or "false positive". Phishy records the ruling, adjusts the indicators from that email, applies it to the whole campaign and replies with what it did.
-- **Approvals** (campaign response): each incident email lists proposed actions, each with its exact reply line, `APPROVE WARNING <reference>` or `APPROVE REMOVAL <reference>`. A reply whose own text is just `APPROVE WARNING` approves the warning that email proposed. Removal is a **dry run** by default: Phishy replies with what it would remove and changes no mailbox. With the optional mailbox write tier, an approved removal moves the copies to Deleted Items.
+- **Approvals** (campaign response): each incident email lists proposed actions, each with its exact reply line, `APPROVE WARNING <reference>` or `APPROVE REMOVAL <reference>`. A reply whose own text is just `APPROVE WARNING` approves the warning that email proposed. Removal exists only with the optional mailbox write tier: an approved removal moves the copies to Deleted Items. There is no dry run: an incident that does not qualify for removal gets no removal proposal, and the incident email says why.
 
 Commands and approvals are accepted only from addresses in `SECURITY_TEAM_DISTRIBUTION` or `SECURITY_TEAM_MEMBERS` (optional: individual team members on your safe domains, never emailed) whose mail passes SES SPF or DKIM checks.
 

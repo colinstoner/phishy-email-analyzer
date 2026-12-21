@@ -17,6 +17,7 @@ import { riskScoreLines } from '../../../src/templates/report.html';
 import type {
   CampaignIncident,
   IncidentSummary,
+  RemovalScope,
   ResponseAction,
 } from '../../../src/services/response/response.types';
 import { emptyReach, mergeReach } from '../../../src/services/response/scope';
@@ -260,6 +261,22 @@ describe('incident email', () => {
     type: 'remove_messages',
     scope: {
       kind: 'remove_messages',
+      mode: 'live',
+      live: {
+        anchor: {
+          mailboxId: 'mbx-reporter',
+          messageId: 'AAMkAG-reporter',
+          internetMessageId: '<lure@mail.example.net>',
+          senderAddress: 'billing@example.net',
+          subject: 'Invoice overdue',
+          subjectHash: 'hash',
+          receivedAt: '2026-11-17T09:14:00.000Z',
+        },
+        match: 'sender_subject',
+        distinctMessages: 1,
+        sameMessageSpreadMinutes: 60,
+        excluded: 0,
+      },
       mailboxes: [],
       messageCount: 2,
       limits: { maxMailboxes: 500, maxMessages: 1000 },
@@ -319,8 +336,9 @@ describe('incident email', () => {
     expect(email.text).toContain('Reply with this line:  APPROVE REMOVAL PHY-RRRR-RRRR-RRRR-RRRR');
     expect(email.text).toContain('Emails a warning to 1 recipient(s), one email each');
     expect(email.text).toContain(
-      'No mailbox is changed: removal is set to dry run in this deployment.'
+      "Moves 2 copy(ies) in 0 mailbox(es) to each person's Deleted Items"
     );
+    expect(email.text).not.toMatch(/dry run/i);
     expect(email.text).toContain('Reply with this line:  false positive');
     expect(email.text).toContain(
       'good until Tue, 17 Nov 2026, 14:00 UTC and applies to this incident only'
@@ -328,6 +346,43 @@ describe('incident email', () => {
     expect(email.html).toContain('APPROVE WARNING PHY-WWWW-WWWW-WWWW-WWWW');
     // The command never stands on a line of its own, so a quoted copy cannot match
     expect(email.text.split('\n').some(line => /^APPROVE /.test(line.trim()))).toBe(false);
+  });
+
+  it('never offers a dry-run removal an earlier version stored', () => {
+    const legacy: ResponseAction = {
+      ...removal,
+      scope: { ...(removal.scope as RemovalScope), mode: undefined, live: undefined },
+    };
+    const text = buildIncidentEmail({
+      incident,
+      proposed: [warning, legacy],
+      done: [],
+      notes: [],
+      commandsEnabled: true,
+      timeZone: 'UTC',
+    }).text;
+    expect(text).toContain('1 action is waiting for your approval.');
+    expect(text).not.toContain('APPROVE REMOVAL');
+  });
+
+  it.each([
+    ['no_reports', 'Nobody has reported this email yet'],
+    ['not_malicious', 'reply to this email with the line "confirmed phishing"'],
+    ['no_anchor', "Outlook's Forward button"],
+  ] as const)('says plainly why no removal is offered (%s) and how to get one', (reason, fix) => {
+    const built = buildIncidentEmail({
+      incident,
+      proposed: [warning],
+      done: [],
+      notes: [],
+      commandsEnabled: true,
+      timeZone: 'UTC',
+      removalNotOffered: reason,
+    });
+    expect(built.text).toContain('REMOVAL NOT OFFERED: NO MAIL WILL BE MOVED YET');
+    expect(built.text).toContain(fix);
+    expect(built.html).toContain('Removal not offered: no mail will be moved yet');
+    expect(built.text).not.toMatch(/dry run/i);
   });
 
   it('keeps each HTML command in the same paragraph as "Reply with this line:"', () => {
