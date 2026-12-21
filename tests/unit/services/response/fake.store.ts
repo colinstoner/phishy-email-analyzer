@@ -84,10 +84,14 @@ export class FakeResponseStore {
     const row = this.incidents.find(i => i.id === id);
     if (row) {
       const stored = row.summary.removalAnchor;
+      const confirmed = row.summary.teamConfirmedBy;
       Object.assign(row, structuredClone(patch));
-      // As the real store's UPDATE: a stored anchor is write-once
+      // As the real store's UPDATE: a stored anchor and confirmation are write-once
       if (patch.summary && stored) {
         row.summary.removalAnchor = structuredClone(stored);
+      }
+      if (patch.summary && confirmed) {
+        row.summary.teamConfirmedBy = confirmed;
       }
     }
   }
