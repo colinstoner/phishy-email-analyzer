@@ -601,7 +601,7 @@ export function emitFanoutScanMetric(metric: FanoutScanMetric): void {
  * - `CampaignIncidentsOpened` (dimension `Trigger`), `CampaignIncidentUpdates`
  * - `ResponseActionsProposed`, `ResponseActionApprovals`,
  *   `ResponseActionApprovalsRejected` (dimension `Reason`),
- *   `ResponseActionsExpired`, `ResponseActionsDryRun`
+ *   `ResponseActionsExpired`
  *   (all dimensioned by `ActionType`)
  */
 export type CampaignResponseMetricName =
@@ -615,7 +615,6 @@ export type CampaignResponseMetricName =
   | 'ResponseActionApprovals'
   | 'ResponseActionApprovalsRejected'
   | 'ResponseActionsExpired'
-  | 'ResponseActionsDryRun'
   | 'CampaignMessagesRemoved'
   | 'CampaignRemovalErrors'
   | 'CampaignRemovalRefused'

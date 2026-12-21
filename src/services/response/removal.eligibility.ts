@@ -4,7 +4,7 @@
  * Blast radius finds copies by what the forward's text claims (sender,
  * subject, a window, or a Message-ID), and a hostile email can steer that:
  * plant a fake forwarded-header block, or reuse a real email's Message-ID.
- * That was acceptable for a warning or a dry run; it is not for a move. So
+ * That is acceptable for a warning; it is not for a move. So
  * a live removal rests on an **anchor**, and names only copies that match
  * it on every rule below.
  *

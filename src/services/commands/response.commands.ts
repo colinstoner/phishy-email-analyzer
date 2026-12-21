@@ -85,7 +85,7 @@ export function parseApprovalCommands(freshText: string): ParsedApprovals {
 export const APPROVAL_HELP = [
   'To approve a proposed action, reply to the incident email with the line it shows, on a line of its own:',
   '  APPROVE WARNING <reference>   - send the targeted warning',
-  '  APPROVE REMOVAL <reference>   - run the removal (a dry run in this version)',
+  '  APPROVE REMOVAL <reference>   - move the remaining copies to Deleted Items',
   'For the warning only, a reply to the latest incident email with just APPROVE WARNING also works.',
   'The reference is the PHY-XXXX-XXXX-XXXX-XXXX code printed next to that action.',
   'Approvals are read only in this exact form, from your own new text; they are never interpreted.',

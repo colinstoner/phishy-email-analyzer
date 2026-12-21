@@ -11,7 +11,7 @@
  * Graph credential: it only invokes the write broker.
  *
  * What it sends, and never more:
- * - `recheckRemoval` runs first, exactly as for the dry run: only approved
+ * - `recheckRemoval` runs first: only approved
  *   message IDs the incident's latest reach still shows are kept, per
  *   approved mailbox; copies new since approval are never included and the
  *   scope is never widened.
@@ -206,7 +206,7 @@ export class LiveRemovalExecutor implements RemovalExecutor {
     let notSameMessage = 0;
     let refusal: string | undefined;
 
-    // 1. The same re-check the dry run uses: never wider than approved
+    // 1. Re-check against the latest reach: never wider than approved
     const { mailboxes: still, counts: recheck } = recheckRemoval(approved, currentReach);
     const addressOf = new Map(approved.mailboxes.map(m => [m.mailboxId, m.address]));
 

@@ -20,6 +20,7 @@ import type { ApprovalCommand } from '../../../../src/services/commands/response
 import type { RemovalExecutor } from '../../../../src/services/response/executors';
 import type {
   ActionResult,
+  RemovalScope,
   RemovedMailbox,
   WarningScope as WarningScopeType,
 } from '../../../../src/services/response/response.types';
@@ -270,18 +271,15 @@ describe('opening an incident', () => {
       warning?.scope.kind === 'send_warning' && warning.scope.recipients.map(r => r.address)
     ).toEqual(['person1@example.com', 'person2@example.com', 'person3@example.com']);
     expect(warning?.scope).not.toHaveProperty('reporters');
-    expect(removal?.scope.kind === 'remove_messages' && removal.scope.messageCount).toBe(5);
+    // This deployment does not remove: no removal is proposed, and none is mentioned
+    expect(removal).toBeUndefined();
 
     expect(sent[0].text).toContain(`APPROVE WARNING ${warning?.reference}`);
-    expect(sent[0].text).toContain(`APPROVE REMOVAL ${removal?.reference}`);
+    expect(sent[0].text).not.toContain('APPROVE REMOVAL');
+    expect(sent[0].text).not.toMatch(/dry run|removal not offered/i);
     expect(sent[0].text).toContain('false positive');
     expect(sent[0].text).toContain('Analysis ID: 3f2b8a1c-0d4e-4f6a-9b2c-7e8d1a5f3c9b');
-    expect(store.events()).toEqual([
-      'incident_opened',
-      'action_proposed',
-      'action_proposed',
-      'incident_email_sent',
-    ]);
+    expect(store.events()).toEqual(['incident_opened', 'action_proposed', 'incident_email_sent']);
     expect(markCampaignAlerted).toHaveBeenCalledWith('campaign-1');
     expect(store.incidents[0].threadMessageId).toBe('ses-1');
   });
@@ -383,7 +381,7 @@ describe('opening an incident', () => {
     expect(employeeEmails(sent).map(e => e.to)).toEqual([LIST]);
     expect(employeeEmails(sent)[0].subject).toContain('is going around');
     expect(proposed(store, 'send_warning')).toBeUndefined();
-    expect(proposed(store, 'remove_messages')).toBeDefined();
+    expect(proposed(store, 'remove_messages')).toBeUndefined();
   });
 
   it('warns both audiences when asked, the list at once and the recipients after approval', async () => {
@@ -460,17 +458,17 @@ describe('approvals', () => {
   it('rejects an unknown reference and a reference used with the wrong verb', async () => {
     const { service, sent, store } = setup();
     await service.handleCampaignReport(reportInput());
-    const removal = proposed(store, 'remove_messages')!;
+    const warning = proposed(store, 'send_warning')!;
     const unknown = await service.handleApprovals(
       approve('send_warning', 'PHY-ZZZZ-ZZZZ-ZZZZ-ZZZZ'),
       TEAM[0]
     );
     expect(unknown.body[0]).toContain('no proposed action has this reference');
     const wrong = await service.handleApprovals(
-      approve('send_warning', removal.reference),
+      approve('remove_messages', warning.reference),
       TEAM[0]
     );
-    expect(wrong.body[0]).toContain('is not a targeted warning');
+    expect(wrong.body[0]).toContain('is not a removal of remaining copies');
     expect(employeeEmails(sent)).toEqual([]);
   });
 
@@ -562,192 +560,96 @@ describe('approvals', () => {
   });
 });
 
-describe('remove remaining copies (dry run only)', () => {
-  it('re-checks the scope, records what it would do, and changes nothing', async () => {
-    const { service, store, mailer, sent } = setup();
+describe('remove remaining copies: there is no dry run', () => {
+  /** A removal proposed by an earlier version as a dry run, still in the database */
+  async function legacyDryRun(store: FakeResponseStore) {
+    const reach = store.incidents[0].reach;
+    const scope: RemovalScope = {
+      kind: 'remove_messages',
+      mailboxes: reach.recipients
+        .filter(r => r.mailboxId && r.messageIds?.length)
+        .map(r => ({
+          address: r.address,
+          mailboxId: r.mailboxId!,
+          messageIds: [...r.messageIds!],
+          folder: r.folder ?? 'unknown',
+        })),
+      messageCount: 5,
+      limits: { maxMailboxes: 500, maxMessages: 1000 },
+      skipped: { noIdentifiers: 0, alreadyPurged: 0, overMailboxCap: 0, overMessageCap: 0 },
+    };
+    return store.asStore().createAction({
+      incidentId: store.incidents[0].id,
+      reference: 'PHY-OLDD-RYRU-NPRO-POSE',
+      type: 'remove_messages',
+      authorization: 'approve',
+      scope,
+      scopeHash: 'legacy',
+      expiresAt: new Date('2026-11-17T14:00:00.000Z'),
+    });
+  }
+
+  it('refuses to approve an earlier dry-run proposal: nothing runs, nothing is approved', async () => {
+    const { service, store, sent } = setup();
     await service.handleCampaignReport(reportInput());
-    const removal = proposed(store, 'remove_messages')!;
+    const legacy = await legacyDryRun(store);
     const reply = await service.handleApprovals(
-      approve('remove_messages', removal.reference),
+      approve('remove_messages', legacy.reference),
       TEAM[1]
     );
-    const text = reply.body.join('\n');
-    expect(text).toContain('DRY RUN');
-    expect(text).toContain('would move 5 copy(ies) in 5 mailbox(es) to Deleted Items');
-    expect(text).toContain('unread in the inbox: 2');
-    expect(text).toContain('read in the inbox: 2');
-    expect(text).toContain('in Junk Email: 1');
-    expect(text).toContain('No mailbox was changed: this was a dry run');
-    expect(store.actions.find(a => a.id === removal.id)).toMatchObject({
-      status: 'dry_run_completed',
-      executor: 'dry_run_removal',
-      approvedBy: 'soc@example.com',
-    });
-    const audit = store.audit.find(e => e.event === 'action_dry_run');
-    expect(audit).toMatchObject({ actor: 'soc@example.com', actionId: removal.id });
-    expect(audit?.detail).toMatchObject({
-      messages: 5,
-      mailboxes: 5,
-      toMove: 5,
-      unreadInInbox: 2,
-      recipients: { total: 6, toMove: 5, notDelivered: 1 },
-    });
-    // The only outbound calls are emails; there is no Graph client here at all
-    expect(mailer.sendEmail).toHaveBeenCalledTimes(1);
-    // A dry run removes nothing, so nobody gets a removal notice
-    expect(sent.filter(e => e.subject.startsWith('Security notice'))).toEqual([]);
-    expect(store.actions.find(a => a.id === removal.id)?.result?.notified).toBeUndefined();
-  });
-
-  it('labels both references in the reply heading', async () => {
-    const { service, store } = setup();
-    await service.handleCampaignReport(reportInput());
-    const incident = store.incidents[0];
-    const removal = proposed(store, 'remove_messages')!;
-    const reply = await service.handleApprovals(
-      approve('remove_messages', removal.reference),
-      TEAM[0]
-    );
-    expect(reply.heading).toBe('Done: approval carried out');
+    expect(reply.heading).toBe('Phishy did not carry out an approval');
     expect(reply.body[0]).toBe(
-      `Approved: removal of remaining copies (dry run) for incident reference ${incident.reference} (action reference ${removal.reference}).`
+      `NO MAIL WAS MOVED. ${legacy.reference} (incident ${store.incidents[0].reference}) cannot remove anything.`
     );
+    expect(reply.body[1]).toContain('does not remove email from mailboxes');
+    const stored = store.actions.find(a => a.id === legacy.id)!;
+    expect(stored.status).toBe('cancelled');
+    expect(stored.approvedBy).toBeUndefined();
+    expect(store.audit.find(e => e.event === 'approval_rejected')?.detail).toEqual({
+      reason: 'not_live',
+    });
+    expect(sent.filter(e => e.subject.startsWith('Security notice'))).toEqual([]);
   });
 
-  it('counts copies already in Deleted Items apart, accounts for every recipient, and says how old the states are', async () => {
-    const { service, store, advance } = setup();
-    const input = reportInput({
-      blastRadius: {
-        ...blast([
-          recipient(1),
-          recipient(2),
-          recipient(3, { folder: 'junk' }),
-          recipient(4, { folder: 'other' }),
-          recipient(5, { folder: 'deleted' }),
-          recipient(6, { folder: 'deleted' }),
-          recipient(7, { folder: 'recoverable' }),
-          recipient(8, { mailboxId: undefined, messageIds: undefined }),
-          {
-            address: 'shared-desk@example.com',
-            mailbox: 'not_checked',
-            deliveryStatus: 'Delivered',
-          },
-          {
-            address: 'alias.team@example.com',
-            mailbox: 'not_checked',
-            deliveryStatus: 'Delivered',
-          },
-          { address: 'person10@example.com', mailbox: 'not_found' },
-          { address: 'failed@example.com', mailbox: 'not_delivered' },
-        ]),
-        totals: { recipients: 13, read: 0, replied: 0, forwarded: 0, notDelivered: 1 },
+  it('withdraws an earlier dry-run proposal in the next incident update', async () => {
+    const { service, store, sent, advance } = setup();
+    await service.handleCampaignReport(reportInput());
+    const legacy = await legacyDryRun(store);
+    advance(31 * 60_000);
+    const later = reportInput();
+    later.match = { ...later.match, detectionCount: 4, shouldAlert: false };
+    await service.handleCampaignReport(later);
+    expect(store.actions.find(a => a.id === legacy.id)?.status).toBe('cancelled');
+    expect(sent[sent.length - 1].text).not.toContain(legacy.reference);
+  });
+
+  it("describes an earlier version's dry-run result truthfully in the history", async () => {
+    const { service, store, sent, advance } = setup();
+    await service.handleCampaignReport(reportInput());
+    const legacy = await legacyDryRun(store);
+    const stored = store.actions.find(a => a.id === legacy.id)!;
+    Object.assign(stored, {
+      status: 'dry_run_completed',
+      approvedBy: 'soc@example.com',
+      result: {
+        executor: 'dry_run_removal',
+        dryRun: true,
+        summary: [],
+        wouldRemove: {
+          mailboxes: 2,
+          messages: 2,
+          toMove: 1,
+          toMoveMailboxes: 1,
+          alreadyInDeletedItems: 1,
+        },
       },
     });
-    await service.handleCampaignReport(input);
-    const removal = proposed(store, 'remove_messages')!;
-    advance(12 * 60_000);
-    const reply = await service.handleApprovals(
-      approve('remove_messages', removal.reference),
-      TEAM[0]
-    );
-    const text = reply.body.join('\n');
-    // The headline is what would move; Deleted Items is reported apart
-    expect(text).toContain('A removal would move 4 copy(ies) in 4 mailbox(es) to Deleted Items:');
-    expect(text).toContain('  in Junk Email: 1');
-    expect(text).toContain('  in another folder, or one Phishy could not identify: 1');
-    expect(text).toContain(
-      'Already in Deleted Items, left where they are: 2 copy(ies) in 2 mailbox(es).'
-    );
-    expect(text).not.toContain('would remove');
-    // Every recipient in one category: 12 listed + 2 counted but not listed
-    expect(text).toContain("All 14 recipient(s) the incident's lookups list or count:");
-    expect(text).toContain('  4: a copy would be moved to Deleted Items');
-    expect(text).toContain('  2: their copy is already in Deleted Items');
-    expect(text).toContain('  1: their copy is only in Recoverable Items');
-    expect(text).toContain('  1: their mailbox was read and holds no copy');
-    expect(text).toContain('  2: delivered, but Phishy did not open the mailbox');
-    expect(text).toContain('  1: not delivered (message trace)');
-    expect(text).toContain('  1: a copy was found, but without a usable mailbox or message ID');
-    expect(text).toContain('  2: counted by a lookup but not listed by it');
-    // The mailboxes nobody could open, defanged, for the team to handle by hand
-    expect(text).toContain('Mailboxes Phishy did not open (check these by hand):');
-    expect(text).toContain('  - shared-desk@example[.]com');
-    expect(text).toContain('  - alias[.]team@example[.]com');
-    // Truthful about when the states were read
-    expect(text).toContain(
-      "Mailbox states are compared with the incident's most recent blast-radius lookup, made at Tue, 17 Nov 2026, 10:00 UTC, 12 minutes before this approval. Phishy did not read the mailboxes again for this dry run."
-    );
-    expect(text).not.toContain('re-checked');
-    expect(text).not.toContain('2026-11-17T10:00');
-    const result = store.actions.find(a => a.id === removal.id)?.result;
-    expect(result?.wouldRemove).toMatchObject({
-      messages: 6,
-      mailboxes: 6,
-      toMove: 4,
-      toMoveMailboxes: 4,
-      alreadyInDeletedItems: 2,
-      alreadyInDeletedItemsMailboxes: 2,
-    });
-    const r = result!.removalRecipients!;
-    expect(
-      r.toMove +
-        r.alreadyInDeletedItems +
-        r.noLongerMatched +
-        r.onlyInRecoverableItems +
-        r.noCopyFound +
-        r.mailboxNotOpened +
-        r.notDelivered +
-        r.noIdentifiers +
-        r.notInApprovedScope +
-        r.sameMailbox +
-        r.unlisted
-    ).toBe(r.total);
-  });
-
-  it('lists at most the incident listing limit of unopened mailboxes, and says how many more', async () => {
-    const { service, store } = setup();
-    const unopened = Array.from({ length: 30 }, (_, n): BlastRadiusRecipient => ({
-      address: `shared${n}@example.com`,
-      mailbox: 'not_checked',
-    }));
-    await service.handleCampaignReport(
-      reportInput({ blastRadius: blast([recipient(1), ...unopened]) })
-    );
-    const reply = await service.handleApprovals(
-      approve('remove_messages', proposed(store, 'remove_messages')!.reference),
-      TEAM[0]
-    );
-    const listed = reply.body.filter(line => line.startsWith('  - shared'));
-    expect(listed).toHaveLength(25);
-    expect(reply.body).toContain('  5 more not listed here.');
-  });
-
-  it('describes a dry run in the next incident update by what would move, and reads older results truthfully', async () => {
-    const { service, store, sent, advance } = setup();
-    await service.handleCampaignReport(
-      reportInput({ blastRadius: blast([recipient(1), recipient(2, { folder: 'deleted' })]) })
-    );
-    const removal = proposed(store, 'remove_messages')!;
-    await service.handleApprovals(approve('remove_messages', removal.reference), TEAM[0]);
     advance(31 * 60_000);
-    const later = reportInput({
-      blastRadius: blast([recipient(1), recipient(2, { folder: 'deleted' })]),
-    });
+    const later = reportInput();
     later.match = { ...later.match, detectionCount: 4, shouldAlert: false };
     await service.handleCampaignReport(later);
     expect(sent[sent.length - 1].text).toContain(
       'it would move 1 copy(ies) in 1 mailbox(es) to Deleted Items; 1 already there. No mailbox was changed.'
-    );
-
-    // A result stored by an earlier version (no `toMove`) is not restated as a removal
-    const stored = store.actions.find(a => a.id === removal.id)!;
-    const { toMove: _m, toMoveMailboxes: _n, ...older } = stored.result!.wouldRemove!;
-    stored.result = { ...stored.result!, wouldRemove: older };
-    advance(31 * 60_000);
-    const again = { ...later, match: { ...later.match, detectionCount: 5 } };
-    await service.handleCampaignReport(again);
-    expect(sent[sent.length - 1].text).toContain(
-      'it matched 2 copy(ies) in 2 mailbox(es), Deleted Items included. No mailbox was changed.'
     );
   });
 
@@ -756,7 +658,7 @@ describe('remove remaining copies (dry run only)', () => {
     await service.handleCampaignReport(reportInput());
     const before = store.audit.map(e => JSON.stringify(e));
     await service.handleApprovals(
-      approve('remove_messages', proposed(store, 'remove_messages')!.reference),
+      approve('send_warning', proposed(store, 'send_warning')!.reference),
       TEAM[0]
     );
     expect(store.audit.slice(0, before.length).map(e => JSON.stringify(e))).toEqual(before);
@@ -971,8 +873,6 @@ describe('APPROVE WARNING without a reference (bound to the email replied to)', 
       status: 'completed',
       approvedBy: 'soc@example.com',
     });
-    // The removal proposed in the same email is untouched
-    expect(proposed(store, 'remove_messages')).toBeDefined();
   });
 
   it('refuses a reply to an older email whose proposal has been replaced', async () => {
@@ -1013,7 +913,7 @@ describe('APPROVE WARNING without a reference (bound to the email replied to)', 
     const entry = store.audit.findIndex(e => e.event === 'incident_email_sent');
     store.audit[entry] = Object.freeze({
       ...store.audit[entry],
-      detail: { messageId: 'ses-1', proposed: [proposed(store, 'remove_messages')!.id] },
+      detail: { messageId: 'ses-1', proposed: ['another-action'] },
     });
     const reply = await service.handleBareWarningApproval(['ses-1'], TEAM[0]);
     expect(reply.body[0]).toContain('is not the one that proposes the warning');
@@ -1188,7 +1088,7 @@ describe('the incident email says why nothing is waiting', () => {
   it('actions waiting: says to reply to this email', async () => {
     const { service, sent } = setup();
     await service.handleCampaignReport(reportInput());
-    expect(sent[0].text).toContain('2 actions are waiting for your approval.');
+    expect(sent[0].text).toContain('1 action is waiting for your approval.');
     expect(sent[0].text).toContain(
       'To approve, reply to this email with the line shown under "Proposed actions".'
     );
@@ -1369,7 +1269,7 @@ describe('false positive', () => {
       'false_positive',
       'SOC@example.com'
     );
-    expect(line).toContain('marked a false positive; 2 proposed action(s) cancelled');
+    expect(line).toContain('marked a false positive; 1 proposed action(s) cancelled');
     expect(store.incidents[0].status).toBe('false_positive');
 
     const reply = await service.handleApprovals(

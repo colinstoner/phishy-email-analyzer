@@ -10,11 +10,9 @@
  * scope computed by code, an approver, an approval window and a result.
  * Every state change is written to an append-only audit trail.
  *
- * The model is shaped so a mailbox write tier can be added later without
- * redesign: a removal action already names the exact Graph message IDs per
- * mailbox, its caps and its approver; only the executor differs (see
- * `executors.ts`): the dry run by default, or the live executor that hands the
- * approved scope to the separate Graph write broker.
+ * A removal action names the exact Graph message IDs per mailbox, its caps
+ * and its approver; the live executor (`executors.ts`) hands the approved
+ * scope to the separate Graph write broker. There is no dry run.
  */
 
 import type {
@@ -32,7 +30,7 @@ export type ResponseActionType = 'send_warning' | 'remove_messages';
  * - `proposed`: waiting for a security-team approval until `expiresAt`
  * - `approved`: approved; the executor is running (or was interrupted)
  * - `completed`: the executor ran (warnings sent; see `result`)
- * - `dry_run_completed`: a dry-run executor ran; nothing was changed
+ * - `dry_run_completed`: an earlier version's dry run ran; nothing was changed (no longer written)
  * - `expired`: not approved in time
  * - `cancelled`: superseded by a newer proposal, or the incident was ruled a false positive
  * - `failed`: the executor could not run
@@ -129,7 +127,7 @@ export interface RemovalAnchor {
   receivedAt: string;
 }
 
-/** Why an incident in a live deployment can only have a dry-run removal */
+/** Why a deployment that removes live offers no removal for this incident (yet) */
 export type LiveUnavailableReason = 'no_anchor' | 'not_malicious' | 'no_reports';
 
 /** What a live removal's scope rests on, for the approver */
@@ -157,14 +155,15 @@ export interface LiveRemovalBasis {
 export interface RemovalScope {
   kind: 'remove_messages';
   /**
-   * `live` only for a scope computed under the live rules (an anchor, and
-   * only copies that match it on sender, exact subject and time); absent means a dry run. Part of
-   * the scope, so of its hash and of what the reference approves: a dry-run
-   * proposal can never be carried out live.
+   * `live`: computed under the live rules (an anchor, and only copies that
+   * match it on sender, exact subject and time). Part of the scope, so of
+   * its hash and of what the reference approves. Every scope Phishy proposes
+   * now is live; absent only on a dry-run scope stored by an earlier
+   * version, which is never carried out (approving it is refused).
    */
   mode?: 'live';
   live?: LiveRemovalBasis;
-  /** Set on a dry-run scope when this deployment is live: why it is not live */
+  /** Stored by an earlier version on its dry-run scopes; no longer written */
   liveUnavailable?: LiveUnavailableReason;
   mailboxes: RemovalMailbox[];
   messageCount: number;
@@ -207,7 +206,7 @@ export interface ResponseAction {
 export interface ActionResult {
   /** Executor name, e.g. `ses_warning` or `dry_run_removal` */
   executor: string;
-  /** True when the executor changed nothing (a dry run) */
+  /** True only on a result an earlier version's dry run stored; always false now */
   dryRun: boolean;
   summary: string[];
   /** Warnings: who was emailed (so nobody is emailed twice) */
@@ -220,7 +219,7 @@ export interface ActionResult {
   distributionSent?: boolean;
   failed?: number;
   notSentForTime?: number;
-  /** Removal dry run: what it would do */
+  /** An earlier version's removal dry run: what it would have done (no longer written) */
   wouldRemove?: RemovalCounts;
   /**
    * A live removal: per-message outcomes by count (moved, already in Deleted
@@ -238,14 +237,13 @@ export interface ActionResult {
     unknown: number;
   };
   /**
-   * Removal dry run: where every recipient the incident knows of ended up,
-   * counts only (absent in results stored by earlier versions)
+   * An earlier version's removal dry run: where every recipient the incident
+   * knew of ended up, counts only (no longer written)
    */
   removalRecipients?: RemovalRecipientCounts;
   /**
-   * A real (non-dry-run) removal: the mailboxes a copy was actually moved
-   * out of, as the executor reports them. Only the future write tier sets
-   * it; the dry-run executor never does. Removal notices go only to these.
+   * A removal: the mailboxes a copy was actually moved out of, as the
+   * executor reports them. Removal notices go only to these.
    */
   removed?: RemovedMailbox[];
   /** Removal notices: who was emailed (so nobody gets one twice) */
@@ -335,12 +333,14 @@ export type AuditEvent =
   | 'incident_updated'
   | 'incident_email_sent'
   | 'incident_false_positive'
+  | 'incident_confirmed'
   | 'action_proposed'
   | 'action_approved'
   | 'approval_rejected'
   | 'action_expired'
   | 'action_cancelled'
   | 'action_executed'
+  /** Written by an earlier version's dry run; no longer written */
   | 'action_dry_run'
   | 'action_failed';
 
@@ -389,6 +389,12 @@ export interface IncidentSummary {
   detectedBy: string;
   /** The first confirmed anchor a report supplied (see `RemovalAnchor`); never replaced */
   removalAnchor?: RemovalAnchor;
+  /**
+   * Who on the security team confirmed it as phishing ("confirmed phishing"
+   * reply), lower case. Counts as a malicious verdict for removal; a later
+   * report's model verdict never takes it away.
+   */
+  teamConfirmedBy?: string;
   /**
    * Set when the reach trigger opened the incident (a malicious report whose
    * blast-radius lookup found enough delivered recipients) rather than the

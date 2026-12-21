@@ -95,7 +95,7 @@ Parameters:
     Description: >
       Campaign response: one incident email per campaign to the security team,
       a targeted warning to the people who received the email, and actions the
-      security team approves by reply (mailbox removal is a dry run unless
+      security team approves by reply (mailbox removal only when
       CampaignRemovalMode is live). Needs
       CampaignAlertsEnabled, the intelligence database with
       migrations/006_campaign_response.sql applied manually, and
@@ -324,11 +324,12 @@ Parameters:
       Used only when the write broker is deployed.
   CampaignRemovalMode:
     Type: String
-    AllowedValues: [dry_run, live]
-    Default: dry_run
+    AllowedValues: ['off', live, dry_run]
+    Default: 'off'
     Description: >
-      How an approved campaign removal is carried out: dry_run (reported, no
-      mailbox changed) or live (the write broker moves the approved copies to
+      Whether Phishy proposes campaign removals: off (never; dry_run is the
+      old name of off, there is no dry run) or live (qualifying incidents get
+      a removal proposal, and the write broker moves the approved copies to
       Deleted Items). live needs CampaignResponseEnabled and the write broker;
       the write broker's GraphWriteEnabled must also be true for anything to
       move. A removal always needs the exact APPROVE REMOVAL reply.

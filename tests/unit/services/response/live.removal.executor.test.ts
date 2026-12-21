@@ -9,10 +9,7 @@
  */
 
 import { CampaignResponseService } from '../../../../src/services/response/campaign.response.service';
-import {
-  DryRunRemovalExecutor,
-  createRemovalExecutor,
-} from '../../../../src/services/response/executors';
+import { createRemovalExecutor } from '../../../../src/services/response/executors';
 import { LiveRemovalExecutor } from '../../../../src/services/response/live.removal.executor';
 import {
   anchorFromReport,
@@ -546,22 +543,19 @@ describe('computeLiveRemovalScope', () => {
 // ── Selection ───────────────────────────────────────────────────────────────
 
 describe('createRemovalExecutor', () => {
-  it('is the dry run by default and for dry_run', () => {
-    expect(createRemovalExecutor()).toBeInstanceOf(DryRunRemovalExecutor);
+  it('is nothing (no removal is ever proposed) by default, for off, and for the old dry_run', () => {
+    expect(createRemovalExecutor()).toBeUndefined();
     expect(
-      createRemovalExecutor({
-        mode: 'dry_run',
-        writeBrokerFunctionName: 'phishy-graph-write-broker',
-      })
-    ).toBeInstanceOf(DryRunRemovalExecutor);
+      createRemovalExecutor({ mode: 'off', writeBrokerFunctionName: 'phishy-graph-write-broker' })
+    ).toBeUndefined();
   });
 
-  it('falls back to the dry run when live has no usable write broker', () => {
+  it('is nothing when live has no usable write broker', () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     for (const name of [undefined, '', 'https://example.com/fn', 'a b']) {
-      const executor = createRemovalExecutor({ mode: 'live', writeBrokerFunctionName: name });
-      expect(executor).toBeInstanceOf(DryRunRemovalExecutor);
-      expect(executor.changesMailboxes).toBe(false);
+      expect(
+        createRemovalExecutor({ mode: 'live', writeBrokerFunctionName: name })
+      ).toBeUndefined();
     }
     warn.mockRestore();
   });
@@ -572,7 +566,7 @@ describe('createRemovalExecutor', () => {
       { send: jest.fn() } as unknown as LambdaInvoker
     );
     expect(executor).toBeInstanceOf(LiveRemovalExecutor);
-    expect(executor.changesMailboxes).toBe(true);
+    expect(executor?.changesMailboxes).toBe(true);
   });
 });
 
@@ -1141,69 +1135,72 @@ describe('a live removal through CampaignResponseService', () => {
   });
 
   it.each([
-    ['no original-message lookup result', {}, 'no_anchor'],
-    [
-      'a Report-button submission',
-      { ...retrieved(), userReport: { reportedAs: 'phishing' } },
-      'no_anchor',
-    ],
+    ['no original-message lookup result', {}],
+    ['a Report-button submission', { ...retrieved(), userReport: { reportedAs: 'phishing' } }],
   ] as const)(
-    'proposes only a dry run, and says why, for %s',
-    async (_label, emailData, reason) => {
+    'proposes no removal, and says why and what would fix it, for %s',
+    async (_label, emailData) => {
       const { service: svc, store, sent } = service();
       await svc.handleCampaignReport(campaignReport([recipient(1)], emailData as never));
-      expect(removals(store)[0].scope).toMatchObject({ liveUnavailable: reason });
-      expect(removals(store)[0].scope).not.toHaveProperty('mode');
+      expect(removals(store)).toEqual([]);
       const text = sent.find(e => e.to === TEAM[0])!.text;
-      expect(text).toContain('Remove remaining copies from mailboxes (dry run)');
-      expect(text).toContain('A live removal is not proposed for this incident');
+      expect(text).not.toMatch(/dry run/i);
+      expect(text).toContain('REMOVAL NOT OFFERED: NO MAIL WILL BE MOVED YET');
+      expect(text).toContain("has not yet found a reported copy in a reporter's own mailbox");
+      expect(text).toContain("Outlook's Forward button");
     }
   );
 
-  it('runs a dry-run proposal as a dry run even though the deployment is live', async () => {
+  it("refuses an earlier version's dry-run proposal: nothing runs and the reply says no mail moved", async () => {
     const { service: svc, store, broker } = service();
     await svc.handleCampaignReport(campaignReport([recipient(1)], {}));
-    const reply = await svc.handleApprovals(approveLine(removals(store)[0].reference), TEAM[0]);
+    const incident = store.incidents[0];
+    const legacyScope: RemovalScope = {
+      kind: 'remove_messages',
+      mailboxes: [
+        {
+          address: 'person1@example.com',
+          mailboxId: MAILBOX(1),
+          messageIds: ['AAMkAG-1'],
+          folder: 'inbox',
+        },
+      ],
+      messageCount: 1,
+      limits: LIMITS,
+      skipped: { noIdentifiers: 0, alreadyPurged: 0, overMailboxCap: 0, overMessageCap: 0 },
+      liveUnavailable: 'no_anchor',
+    };
+    const legacy = await store.asStore().createAction({
+      incidentId: incident.id,
+      reference: 'PHY-LEGA-CYDR-YRUN-0001',
+      type: 'remove_messages',
+      authorization: 'approve',
+      scope: legacyScope,
+      scopeHash: 'legacy',
+      expiresAt: new Date(Date.parse('2026-11-17T12:00:00.000Z')),
+    });
+    const reply = await svc.handleApprovals(approveLine(legacy.reference), TEAM[0]);
     expect(broker.calls).toEqual([]);
-    expect(removals(store)[0].status).toBe('dry_run_completed');
-    expect(reply.body.join('\n')).toContain(
-      'This removal was proposed as a dry run, so it ran as a dry run'
-    );
+    expect(reply.heading).toBe('Phishy did not carry out an approval');
+    expect(reply.body[0]).toContain('NO MAIL WAS MOVED');
+    expect(reply.body.join('\n')).toContain('Dry runs no longer exist');
+    expect(store.actions.find(a => a.id === legacy.id)?.status).toBe('cancelled');
   });
 
-  it('runs a live proposal as a dry run when the deployment is no longer live', async () => {
+  it('refuses a live proposal once the deployment no longer removes', async () => {
     const clock = { now: new Date('2026-11-17T10:00:00.000Z') };
     const live = service({ clock });
     await live.service.handleCampaignReport(campaignReport([recipient(1)]));
     const reference = removals(live.store)[0].reference;
-    // The operator switches back to dry run; the stored proposal remains
-    const dry = service({ live: false, store: live.store, clock });
-    const reply = await dry.service.handleApprovals(approveLine(reference), TEAM[0]);
+    // The operator turns removal off; the stored proposal remains
+    const off = service({ live: false, store: live.store, clock });
+    const reply = await off.service.handleApprovals(approveLine(reference), TEAM[0]);
     expect(live.broker.calls).toEqual([]);
-    expect(dry.broker.calls).toEqual([]);
-    expect(removals(live.store)[0].status).toBe('dry_run_completed');
-    expect(reply.body.join('\n')).toContain(
-      'proposed as a live removal, but this deployment is now set to dry run'
-    );
+    expect(removals(live.store)[0].status).toBe('cancelled');
+    expect(reply.body.join('\n')).toContain('does not remove email from mailboxes');
   });
 
-  it('proposes the live removal after a dry run of the same copies (the mode is part of the scope)', async () => {
-    const { service: svc, store, advance } = service();
-    await svc.handleCampaignReport(campaignReport([recipient(1)], {}));
-    await svc.handleApprovals(approveLine(removals(store)[0].reference), TEAM[0]);
-    advance(31 * 60_000);
-    const later = campaignReport([recipient(1)]);
-    (later as { match: { detectionCount: number; shouldAlert: boolean } }).match.detectionCount = 4;
-    await svc.handleCampaignReport(later);
-    expect(
-      removals(store).map(a => [a.status, a.scope.kind === 'remove_messages' ? a.scope.mode : 'x'])
-    ).toEqual([
-      ['dry_run_completed', undefined],
-      ['proposed', 'live'],
-    ]);
-  });
-
-  it('a fan-out scan incident proposes only a dry-run removal', async () => {
+  it('a fan-out scan incident offers no removal until someone reports it', async () => {
     const { service: svc, store, sent } = service();
     await svc.openIncidentFromFanoutAlert({
       subject: SUBJECT,
@@ -1211,15 +1208,53 @@ describe('a live removal through CampaignResponseService', () => {
       reach: report([recipient(1), recipient(2)]),
       reasons: ['One external sender reached 40 internal recipients in 6 minutes'],
     });
-    expect(removals(store)[0].scope).toMatchObject({ liveUnavailable: 'no_reports' });
-    expect(removals(store)[0].scope).not.toHaveProperty('mode');
-    expect(sent[0].text).toContain('nobody has reported it yet');
+    expect(removals(store)).toEqual([]);
+    expect(sent[0].text).toContain('Nobody has reported this email yet');
+    expect(sent[0].text).not.toMatch(/dry run/i);
   });
 
-  it('a malicious verdict is required for a live proposal', async () => {
-    const { service: svc, store } = service();
+  it('a malicious verdict (or the team confirmation) is required for a removal', async () => {
+    const { service: svc, store, sent } = service();
     await svc.handleCampaignReport(campaignReport([recipient(1)], retrieved(), 'suspicious'));
-    expect(removals(store)[0].scope).toMatchObject({ liveUnavailable: 'not_malicious' });
+    expect(removals(store)).toEqual([]);
+    expect(sent[0].text).toContain('reply to this email with the line "confirmed phishing"');
+  });
+
+  it('the team confirmation proposes the live removal at once', async () => {
+    const { service: svc, store, sent } = service();
+    await svc.handleCampaignReport(campaignReport([recipient(1)], retrieved(), 'suspicious'));
+    store.analyses.set('analysis-1', store.incidents[0].campaignSignature);
+    const line = await svc.onVerdict('analysis-1', 'confirmed_phishing', 'Analyst@Example.com');
+    expect(line).toContain('A removal of the remaining copies is proposed');
+    expect(store.incidents[0].summary.teamConfirmedBy).toBe('analyst@example.com');
+    expect(removals(store).map(a => (a.scope as RemovalScope).mode)).toEqual(['live']);
+    expect(sent[sent.length - 1].text).toContain('analyst@example.com confirmed it as phishing');
+    // Said again, it changes nothing
+    expect(await svc.onVerdict('analysis-1', 'confirmed_phishing', TEAM[0])).toContain(
+      'already confirmed'
+    );
+    expect(removals(store)).toHaveLength(1);
+  });
+
+  it('the team confirmation without an anchor says what is still missing', async () => {
+    const { service: svc, store } = service();
+    await svc.handleCampaignReport(campaignReport([recipient(1)], {}, 'suspicious'));
+    store.analyses.set('analysis-1', store.incidents[0].campaignSignature);
+    const line = await svc.onVerdict('analysis-1', 'confirmed_phishing', TEAM[0]);
+    expect(line).toContain('A removal still cannot be offered');
+    expect(line).toContain("Outlook's Forward button");
+    expect(removals(store)).toEqual([]);
+  });
+
+  it('a later suspicious report never downgrades a malicious incident', async () => {
+    const { service: svc, store, advance } = service();
+    await svc.handleCampaignReport(campaignReport([recipient(1)]));
+    advance(31 * 60_000);
+    const later = campaignReport([recipient(1)], retrieved(), 'suspicious');
+    (later as { match: { detectionCount: number } }).match.detectionCount = 4;
+    await svc.handleCampaignReport(later);
+    expect(store.incidents[0].summary.verdict).toBe('phishing');
+    expect(removals(store).some(a => a.status === 'proposed')).toBe(true);
   });
 
   it('runs only on the exact approval, notices only people whose copy was moved, audits the counts', async () => {
@@ -1388,19 +1423,19 @@ describe('a live removal through CampaignResponseService', () => {
       return next;
     };
     const { service: svc, store, sent, advance } = service();
-    // No anchor yet: only a dry run can be proposed
+    // No anchor yet: no removal can be proposed
     await svc.handleCampaignReport(campaignReport([recipient(1)], {}));
     advance(2 * 60_000);
     expect(await svc.handleCampaignReport(later())).toBe('updated');
     expect(removals(store).some(a => (a.scope as RemovalScope).mode === 'live')).toBe(true);
-    expect(sent[sent.length - 1].text).toContain('so a live removal can be proposed');
+    expect(sent[sent.length - 1].text).toContain('now qualifies for removal');
     // Once per incident: the next report inside the interval is deferred
     const again = later();
     (again as { match: { detectionCount: number } }).match.detectionCount = 5;
     advance(2 * 60_000);
     expect(await svc.handleCampaignReport(again)).toBe('update_deferred');
 
-    // A dry-run deployment gains nothing from the anchor: the interval holds
+    // A deployment that does not remove gains nothing from the anchor: the interval holds
     const dry = service({ live: false });
     await dry.service.handleCampaignReport(campaignReport([recipient(1)], {}));
     dry.advance(2 * 60_000);
