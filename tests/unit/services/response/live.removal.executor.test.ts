@@ -1246,6 +1246,55 @@ describe('a live removal through CampaignResponseService', () => {
     expect(removals(store)).toEqual([]);
   });
 
+  it('a report that read the incident before the confirmation cannot erase it', async () => {
+    const { service: svc, store, advance } = service();
+    await svc.handleCampaignReport(campaignReport([recipient(1)], retrieved(), 'suspicious'));
+    store.analyses.set('analysis-1', store.incidents[0].campaignSignature);
+    // A report reads the incident, then the confirmation lands, then the report writes
+    const stale = structuredClone(store.incidents[0]);
+    await svc.onVerdict('analysis-1', 'confirmed_phishing', TEAM[0]);
+    const proposedRef = removals(store).find(a => a.status === 'proposed')?.reference;
+    await store.updateIncident(stale.id, { summary: stale.summary });
+    expect(store.incidents[0].summary.teamConfirmedBy).toBe(TEAM[0]);
+    // A later suspicious report keeps the removal on offer
+    advance(31 * 60_000);
+    const later = campaignReport([recipient(1)], retrieved(), 'suspicious');
+    (later as { match: { detectionCount: number } }).match.detectionCount = 4;
+    await svc.handleCampaignReport(later);
+    expect(removals(store).find(a => a.status === 'proposed')?.reference).toBe(proposedRef);
+  });
+
+  it('a confirmation proposes the removal for an incident that qualified before removal was live', async () => {
+    const clock = { now: new Date('2026-11-17T10:00:00.000Z') };
+    const off = service({ live: false, clock });
+    await off.service.handleCampaignReport(campaignReport([recipient(1)]));
+    expect(removals(off.store)).toEqual([]);
+    off.store.analyses.set('analysis-1', off.store.incidents[0].campaignSignature);
+    const live = service({ store: off.store, clock });
+    const line = await live.service.onVerdict('analysis-1', 'confirmed_phishing', TEAM[0]);
+    const removal = removals(off.store).find(a => a.status === 'proposed');
+    expect(removal).toBeDefined();
+    expect(line).toContain(`action reference ${removal!.reference}`);
+    expect(live.sent[live.sent.length - 1].text).toContain(`APPROVE REMOVAL ${removal!.reference}`);
+  });
+
+  it('says so when the update could not be sent, and a repeated confirmation resends it', async () => {
+    const { service: svc, store, mailer, sent } = service();
+    await svc.handleCampaignReport(campaignReport([recipient(1)], retrieved(), 'suspicious'));
+    store.analyses.set('analysis-1', store.incidents[0].campaignSignature);
+    const fail = async () => ({ success: false, messageId: '' });
+    mailer.sendThreadedEmail.mockImplementationOnce(fail);
+    mailer.sendEmail.mockImplementationOnce(fail);
+    const first = await svc.onVerdict('analysis-1', 'confirmed_phishing', TEAM[0]);
+    expect(first).toContain('could not be sent');
+    expect(first).not.toContain('sent just now');
+    const reference = removals(store).find(a => a.status === 'proposed')!.reference;
+    const again = await svc.onVerdict('analysis-1', 'confirmed_phishing', TEAM[0]);
+    expect(again).toContain('already confirmed');
+    expect(again).toContain(`sent just now (action reference ${reference})`);
+    expect(sent[sent.length - 1].text).toContain(`APPROVE REMOVAL ${reference}`);
+  });
+
   it('a later suspicious report never downgrades a malicious incident', async () => {
     const { service: svc, store, advance } = service();
     await svc.handleCampaignReport(campaignReport([recipient(1)]));

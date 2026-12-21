@@ -691,15 +691,19 @@ export class CampaignResponseService {
     const reach = mergeReach(stored.reach, input.blastRadius, input.blastRadiusEnabled);
     const summary = this.withDelivery(this.summaryFrom(input, stored.summary), reach);
     await this.store.updateIncident(stored.id, { reach, summary, reportCount });
-    if (summary.removalAnchor && !stored.summary.removalAnchor) {
-      // The store keeps the first anchor written (another report may have
-      // set one since this one was read): use the stored one, never ours
+    if (!stored.summary.removalAnchor || !stored.summary.teamConfirmedBy) {
+      // The store keeps the first anchor and confirmation written (another
+      // report, or a "confirmed phishing" reply, may have set one since this
+      // report read the incident): plan from what is stored, never ours
       const fresh = await this.store.getIncident(stored.id);
       const kept = fresh?.summary.removalAnchor;
       if (kept) {
         summary.removalAnchor = kept;
       } else {
         delete summary.removalAnchor;
+      }
+      if (fresh?.summary.teamConfirmedBy) {
+        summary.teamConfirmedBy = fresh.summary.teamConfirmedBy;
       }
     }
     const incident: CampaignIncident = { ...stored, reach, summary, reportCount };
@@ -2293,40 +2297,59 @@ export class CampaignResponseService {
 
   private async onConfirmed(analysisId: string, by: string): Promise<string | undefined> {
     try {
-      const stored = await this.store.getIncidentForAnalysis(analysisId);
-      if (stored?.status !== 'open') {
+      const found = await this.store.getIncidentForAnalysis(analysisId);
+      if (found?.status !== 'open') {
         return undefined;
       }
-      if (stored.summary.teamConfirmedBy) {
-        return `Incident ${stored.reference} was already confirmed as phishing by ${stored.summary.teamConfirmedBy}.`;
+      const already = found.summary.teamConfirmedBy;
+      if (!already) {
+        // Write-once in the store: a report processed at the same time keeps it
+        await this.store.updateIncident(found.id, {
+          summary: { ...found.summary, teamConfirmedBy: by },
+        });
+        await this.store.appendAudit({
+          incidentId: found.id,
+          event: 'incident_confirmed',
+          actor: by,
+          detail: { analysisId },
+        });
       }
-      const summary: IncidentSummary = { ...stored.summary, teamConfirmedBy: by };
-      await this.store.updateIncident(stored.id, { summary });
-      await this.store.appendAudit({
-        incidentId: stored.id,
-        event: 'incident_confirmed',
-        actor: by,
-        detail: { analysisId },
-      });
-      const incident: CampaignIncident = { ...stored, summary };
+      // Plan from what is stored now, not from what this reply read
+      const incident = (await this.store.getIncident(found.id)) ?? {
+        ...found,
+        summary: { ...found.summary, teamConfirmedBy: by },
+      };
+      const confirmed = already
+        ? `Incident ${incident.reference} was already confirmed as phishing by ${already}.`
+        : `Incident ${incident.reference} is confirmed as phishing.`;
       const plan = this.removalScope(incident);
       if (!plan) {
-        return `Incident ${incident.reference} is confirmed as phishing.`;
+        return confirmed;
       }
       if ('notOffered' in plan) {
-        return `Incident ${incident.reference} is confirmed as phishing. A removal still cannot be offered: ${REMOVAL_BLOCKER[plan.notOffered]}`;
+        return `${confirmed} A removal still cannot be offered: ${REMOVAL_BLOCKER[plan.notOffered]}`;
       }
-      if (this.qualifiesForRemoval(stored)) {
-        return `Incident ${incident.reference} is confirmed as phishing. It already qualified for removal: use the removal line in the latest incident email.`;
-      }
-      await this.respond(incident, {
+      // Propose (or keep the same proposal and its reference) and send it,
+      // whatever earlier emails offered: repeating the reply retries this
+      const sent = await this.respond(incident, {
         done: [],
         changes: [
-          `${by} confirmed it as phishing, so a removal of the remaining copies is proposed below.`,
+          already
+            ? `${by} asked again for the removal of the remaining copies of this confirmed phishing email.`
+            : `${by} confirmed it as phishing, so a removal of the remaining copies is proposed below.`,
         ],
         forceApprove: incident.trigger === 'fanout_scan' && incident.reportCount === 0,
       });
-      return `Incident ${incident.reference} is confirmed as phishing. A removal of the remaining copies is proposed in an incident update sent just now.`;
+      const removal = (await this.store.listActions(incident.id)).find(
+        a => a.type === 'remove_messages' && a.status === 'proposed'
+      );
+      if (!removal) {
+        return `${confirmed} No removal is proposed: there are no remaining copies to move (they were already removed or deleted).`;
+      }
+      if (!sent) {
+        return `${confirmed} A removal is proposed, but the incident update could not be sent (see the logs). Reply "confirmed phishing" again to resend it.`;
+      }
+      return `${confirmed} A removal of the remaining copies is proposed in an incident update sent just now (action reference ${removal.reference}).`;
     } catch (error) {
       logger.warn('Could not apply the confirmation to a campaign incident', {
         error: error instanceof Error ? error.message : String(error),

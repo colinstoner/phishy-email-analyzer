@@ -249,12 +249,13 @@ export class ResponseStore {
         typeof value === 'object' && !(value instanceof Date) ? JSON.stringify(value) : value
       );
       if (key === 'summary') {
-        // The live-removal anchor is write-once: a stored anchor always
-        // survives (two reports processed at once cannot replace or drop
-        // it), and the incoming one is kept only when none is stored. One
-        // statement, so a concurrent update re-evaluates it on the new row
+        // The live-removal anchor and the security team's confirmation are
+        // write-once: a stored value always survives (a report that read the
+        // incident before it was written cannot replace or drop it), and the
+        // incoming one is kept only when none is stored. One statement, so a
+        // concurrent update re-evaluates it on the new row
         sets.push(
-          `summary = CASE WHEN summary ? 'removalAnchor' THEN $${params.length}::jsonb || jsonb_build_object('removalAnchor', summary->'removalAnchor') ELSE $${params.length}::jsonb END`
+          `summary = $${params.length}::jsonb || jsonb_strip_nulls(jsonb_build_object('removalAnchor', summary->'removalAnchor', 'teamConfirmedBy', summary->'teamConfirmedBy'))`
         );
         continue;
       }
