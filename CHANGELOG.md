@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Design note: grouping a wave by its sender** (`docs/ARCHITECTURE.md`, not built). A wave that gives each recipient its own subject defeats the campaign signature, the fan-out scan, blast radius and the removal rule at once, since all four are keyed on the subject; in production one such wave produced seven malicious reports and no incident. The note links malicious reports to an open incident by exact sender address within a window, finds the wave's other copies with blast radius's sender-only mode, and covers removal in two stages: a union of the anchored scopes, inside invariant 7, and sender-wave eligibility, which widens invariant 7 and is not built without amending it. Its choices rest on a read-only study of one deployment's stored data, and the note says how to repeat it.
 - **A Microsoft 365 setup guide** (`docs/MICROSOFT_365.md`): the stages in order, from forwarding to Graph reads, campaign response, the Outlook Report button and approved removal, with a test after each. It documents the Report-button route for the first time: Defender delivers user reports only to a mailbox in the organization (not an outside address or a mail contact), so the reports go to a reporting mailbox and a mail-flow rule Bccs them to Phishy.
 
 ### Changed
