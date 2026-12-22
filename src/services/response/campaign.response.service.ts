@@ -25,7 +25,15 @@
  *    notice. There is no dry run: until the incident qualifies, no removal
  *    is offered, and the incident email says why and what would change that;
  * 4. later reports and wider reach update the incident in the same thread,
- *    rate-limited.
+ *    rate-limited;
+ * 5. with `linkBySender` (migration 007), malicious reports of one exact
+ *    sender address with different subjects, within `linkWindowHours`, are
+ *    one incident: a wave that gives every recipient its own subject. Their
+ *    reports count together toward the threshold, the incident's reach adds
+ *    a lookup of everything that sender delivered in the wave's window, and
+ *    the removal covers every reported copy's scope (and, with
+ *    `removal.senderWave`, the sender's whole wave once two people's
+ *    reported copies with different subjects are confirmed).
  *
  * Nothing runs automatically on one person's word: an action set to `auto`
  * is proposed for approval instead until at least two people have reported
@@ -44,6 +52,7 @@
  *   campaign response.
  */
 
+import { randomUUID } from 'crypto';
 import { createLogger } from '../../utils/logger';
 import { emitCampaignResponseMetric } from '../../utils/metrics';
 import type { CampaignResponseConfig } from '../../config/schema';
@@ -71,9 +80,17 @@ import {
   LiveRemovalRules,
   anchorFromReport,
   computeLiveRemovalScope,
+  computeSenderWaveScope,
+  senderWaveOf,
 } from './removal.eligibility';
 import { generateReference } from './reference';
-import { RESPONSE_MIGRATION, ResponseStore, ResponseStoreUnavailableError } from './response.store';
+import {
+  MAX_INCIDENT_ANCHORS,
+  RESPONSE_MIGRATION,
+  ResponseStore,
+  ResponseStoreUnavailableError,
+  WaveMember,
+} from './response.store';
 import {
   ActionAuthorization,
   ActionResult,
@@ -83,6 +100,7 @@ import {
   FanoutIncidentOutcome,
   IncidentReach,
   IncidentSummary,
+  IncidentWave,
   LiveUnavailableReason,
   RemovalAnchor,
   RemovalScope,
@@ -132,8 +150,20 @@ export interface CampaignResponseDeps {
   legacyAlert: (match: CampaignMatch) => Promise<boolean>;
   markCampaignAlerted: (campaignId: string) => Promise<void>;
   removalExecutor?: RemovalExecutor;
+  /**
+   * Blast radius for every message one sender delivered in a window, any
+   * subject (blast radius's sender-only mode): run for an incident linked by
+   * sender, so its reach covers the wave's unreported subjects. Absent
+   * without blast radius.
+   */
+  senderWaveLookup?: (
+    key: { senderAddress: string; receivedFrom: Date; receivedTo: Date },
+    remainingMs: number | undefined
+  ) => Promise<BlastRadiusReport>;
   now?: () => Date;
   newReference?: () => string;
+  /** Waits between looks for another invocation's wave incident (tests replace it) */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export interface CampaignReportInput {
@@ -144,6 +174,8 @@ export interface CampaignReportInput {
   emailData: Pick<ExtractedEmailData, 'subject' | 'forwardedHeaders'> &
     Partial<Pick<ExtractedEmailData, 'retrievedOriginal' | 'userReport' | 'headers'>>;
   analysisId?: string;
+  /** Who made this report (`originalForwarder`), when known */
+  reporter?: string;
   /** This report's blast-radius lookup, when one ran */
   blastRadius?: BlastRadiusReport;
   blastRadiusEnabled: boolean;
@@ -191,6 +223,52 @@ export interface ApprovalReply {
 
 /** Distinct reporters a campaign needs before an `auto` action may run */
 export const AUTO_MIN_REPORTERS = 2;
+
+/**
+ * A sender wave opens an incident at the campaign alert's own threshold,
+ * counted across the sender's campaigns: this many reports from
+ * `WAVE_MIN_REPORTERS` people, within `linkWindowHours`.
+ */
+export const WAVE_MIN_REPORTS = 3;
+export const WAVE_MIN_REPORTERS = 2;
+
+/** `campaignResponse.linkWindowHours` when not set: the campaign alert's own window */
+export const DEFAULT_LINK_WINDOW_HOURS = 4;
+
+/** How long a report that lost a wave claim waits for the winner's incident: attempts × ms */
+const WAVE_CLAIM_WAIT_ATTEMPTS = 6;
+const WAVE_CLAIM_WAIT_MS = 500;
+
+/** Widest window the sender-wave lookup reads */
+const MAX_WAVE_LOOKUP_MS = 24 * 3_600_000;
+
+/** Subjects a wave summary keeps */
+const MAX_WAVE_SUBJECTS = 20;
+
+/** Reports and distinct reporters across a wave's campaigns */
+function waveTotals(members: WaveMember[]): { reports: number; reporters: string[] } {
+  const reporters = new Set<string>();
+  let reports = 0;
+  for (const member of members) {
+    reports += member.reportCount;
+    for (const reporter of member.reporters) {
+      reporters.add(reporter.toLowerCase());
+    }
+  }
+  return { reports, reporters: [...reporters] };
+}
+
+function sameAnchor(a: RemovalAnchor, b: RemovalAnchor): boolean {
+  return a.mailboxId === b.mailboxId && a.messageId === b.messageId;
+}
+
+/** The incident's anchors: the list, or the single anchor an earlier version stored */
+function anchorsOf(summary: IncidentSummary): RemovalAnchor[] {
+  if (summary.removalAnchors?.length) {
+    return summary.removalAnchors.slice(0, MAX_INCIDENT_ANCHORS);
+  }
+  return summary.removalAnchor ? [summary.removalAnchor] : [];
+}
 
 /** Why a reach-triggered incident was opened: the numbers, for the email and the audit */
 export interface ReachBasis {
@@ -392,6 +470,7 @@ export class CampaignResponseService {
   private readonly store: ResponseStore;
   private readonly now: () => Date;
   private readonly newReference: () => string;
+  private readonly sleep: (ms: number) => Promise<void>;
   private readonly warningExecutor: SesWarningExecutor;
   /** Undefined when this deployment does not remove: then no removal is ever proposed */
   private readonly removalExecutor: RemovalExecutor | undefined;
@@ -400,6 +479,9 @@ export class CampaignResponseService {
     this.store = deps.store;
     this.now = deps.now ?? ((): Date => new Date());
     this.newReference = deps.newReference ?? ((): string => generateReference());
+    this.sleep =
+      deps.sleep ??
+      ((ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms)));
     this.warningExecutor = new SesWarningExecutor(deps.mailer);
     // Only when the operator chose `live` and named a write broker
     this.removalExecutor = deps.removalExecutor ?? createRemovalExecutor(deps.config.removal);
@@ -407,6 +489,11 @@ export class CampaignResponseService {
 
   private get config(): CampaignResponseConfig {
     return this.deps.config;
+  }
+
+  /** How far apart reports of one sender may be and still be linked */
+  private get linkWindowHours(): number {
+    return this.config.linkWindowHours ?? DEFAULT_LINK_WINDOW_HOURS;
   }
 
   /** The live-removal eligibility rules from configuration, with conservative defaults */
@@ -430,21 +517,36 @@ export class CampaignResponseService {
     if (!this.removalExecutor) {
       return undefined;
     }
-    const anchor = incident.summary.removalAnchor;
+    const anchors = anchorsOf(incident.summary);
     if (incident.reportCount === 0) {
       return { notOffered: 'no_reports' };
     }
     if (!maliciousOrConfirmed(incident.summary)) {
       return { notOffered: 'not_malicious' };
     }
-    if (!anchor) {
+    if (anchors.length === 0) {
       return { notOffered: 'no_anchor' };
     }
     const limits = {
       maxMailboxes: this.config.maxRemovalMailboxes,
       maxMessages: this.config.maxRemovalMessages,
     };
-    return { scope: computeLiveRemovalScope(incident.reach, limits, anchor, this.liveRules) };
+    const wave = this.senderWave(incident);
+    if (wave) {
+      return { scope: computeSenderWaveScope(incident.reach, limits, wave, this.liveRules) };
+    }
+    return { scope: computeLiveRemovalScope(incident.reach, limits, anchors, this.liveRules) };
+  }
+
+  /** Sender-wave eligibility for this incident, when it is on and the anchors support it */
+  private senderWave(incident: CampaignIncident): ReturnType<typeof senderWaveOf> {
+    if (!this.config.linkBySender || this.config.removal?.senderWave !== true) {
+      return undefined;
+    }
+    return senderWaveOf(anchorsOf(incident.summary), this.liveRules, {
+      confirmed: incident.summary.teamConfirmedBy !== undefined,
+      maxSpanHours: this.linkWindowHours,
+    });
   }
 
   /** Could a live removal be proposed for this incident (whether or not copies remain)? */
@@ -474,15 +576,50 @@ export class CampaignResponseService {
    */
   async handleCampaignReport(input: CampaignReportInput): Promise<CampaignResponseOutcome> {
     try {
-      const existing = await this.store.getIncidentBySignature(input.match.signature);
-      if (!existing) {
-        if (input.match.shouldAlert) {
-          return await this.open(input);
+      const signature = input.match.signature;
+      // With linkBySender: this malicious report's campaign, under its sender
+      const sender = await this.recordSighting(input);
+      const existing = await this.store.getIncidentBySignature(signature);
+      if (existing) {
+        if (sender) {
+          await this.store.linkWaveMembers(existing.id, sender, [signature]);
         }
-        const reach = this.reachBasis(input);
-        return reach ? await this.open(input, reach) : 'below_threshold';
+        return await this.update(existing, input, sender ?? existing.summary.wave?.senderAddress);
       }
-      return await this.update(existing, input);
+      if (this.config.linkBySender) {
+        // A campaign already linked to a wave updates that incident, whatever
+        // this report's own verdict or sender (it is not counted toward the
+        // wave unless it qualified above)
+        const member = await this.store.getIncidentByWaveMember(signature);
+        if (member) {
+          return await this.update(member, input, member.summary.wave?.senderAddress ?? sender);
+        }
+      }
+      if (sender) {
+        // Another subject from a sender whose wave already has an incident
+        const linked = await this.store.findOpenWaveIncident(sender, this.linkSince());
+        if (linked) {
+          const added = await this.store.linkWaveMembers(linked.id, sender, [signature]);
+          if (added > 0) {
+            await this.store.appendAudit({
+              incidentId: linked.id,
+              event: 'campaign_linked',
+              actor: PHISHY,
+              detail: { basis: 'sender_address', campaigns: added },
+            });
+            emitCampaignResponseMetric('CampaignsLinkedBySender', added);
+          }
+          return await this.update(linked, input, sender, added > 0);
+        }
+      }
+      if (input.match.shouldAlert) {
+        return await this.open(input, undefined, sender);
+      }
+      const reach = this.reachBasis(input);
+      if (reach) {
+        return await this.open(input, reach, sender);
+      }
+      return sender ? await this.openWave(input, sender) : 'below_threshold';
     } catch (error) {
       if (error instanceof ResponseStoreUnavailableError) {
         // Migration 006 missing: exactly the campaign alert without campaign response
@@ -527,16 +664,273 @@ export class CampaignResponseService {
     };
   }
 
-  private summaryFrom(input: CampaignReportInput, previous?: IncidentSummary): IncidentSummary {
+  // -------------------------------------------------------------------------
+  // Sender waves (linkBySender, migration 007)
+  // -------------------------------------------------------------------------
+
+  /** Reports of one sender reported after this are linked */
+  private linkSince(): Date {
+    return new Date(this.now().getTime() - this.linkWindowHours * 3_600_000);
+  }
+
+  /**
+   * The sender address a report is linked by: the anchor's From address
+   * when the report has one (Exchange's stored value), otherwise the
+   * claimed sender. Only for a malicious fused verdict, and never an
+   * address on a safe domain. Hostile: compared as data only.
+   */
+  private waveSender(input: CampaignReportInput): string | undefined {
+    if (
+      !this.config.linkBySender ||
+      input.analysis.analysisFailed ||
+      !MALICIOUS_VERDICTS.includes(input.risk.verdict as ThreatVerdict)
+    ) {
+      return undefined;
+    }
+    const forwarded = input.emailData.forwardedHeaders ?? {};
+    const address = (
+      this.anchorOf(input)?.senderAddress ??
+      input.blastRadius?.criteria?.senderAddress ??
+      senderParts(forwarded['Original-From']).address
+    )
+      ?.trim()
+      .toLowerCase();
+    if (!address || !ADDRESS.test(address) || isSafeRecipient(address, this.deps.safeDomains)) {
+      return undefined;
+    }
+    return address.slice(0, 320);
+  }
+
+  /** Record this report's campaign under its sender; the sender, or undefined when not linked */
+  private async recordSighting(input: CampaignReportInput): Promise<string | undefined> {
+    const sender = this.waveSender(input);
+    if (!sender) {
+      return undefined;
+    }
+    const anchor = this.reportAnchor(input);
+    const reporter = this.reporterOf(input);
+    // One report counted, by its own reporter, in the link window: never
+    // the campaign's lifetime totals (a campaign is a subject, not a sender)
+    const recorded = await this.store.recordWaveSighting({
+      campaignSignature: input.match.signature,
+      senderAddress: sender,
+      subject: this.reportedSubject(input) || undefined,
+      reports: 1,
+      ...(reporter ? { reporter } : {}),
+      ...(anchor ? { anchor } : {}),
+      windowStart: this.linkSince(),
+    });
+    return recorded ? sender : undefined;
+  }
+
+  /** The address that made this report, lower case */
+  private reporterOf(input: CampaignReportInput): string | undefined {
+    const address = (input.reporter ?? input.blastRadius?.reporterAddress)?.trim().toLowerCase();
+    return address && ADDRESS.test(address) ? address.slice(0, 320) : undefined;
+  }
+
+  /** The sender's campaigns, together, reach the campaign alert's threshold */
+  private waveQualifies(members: WaveMember[]): boolean {
+    const campaigns = new Set(members.map(member => member.campaignSignature)).size;
+    const totals = waveTotals(members);
+    return (
+      campaigns >= 2 &&
+      totals.reports >= WAVE_MIN_REPORTS &&
+      totals.reporters.length >= WAVE_MIN_REPORTERS
+    );
+  }
+
+  /**
+   * Open one incident for the sender's wave when its campaigns together
+   * cross the threshold. The campaigns are claimed first (one conditional
+   * UPDATE), so two reports of the wave arriving at once open one incident:
+   * the one that does not get this campaign's row waits briefly for the
+   * other's incident and updates it.
+   */
+  private async openWave(
+    input: CampaignReportInput,
+    sender: string
+  ): Promise<CampaignResponseOutcome> {
+    const token = randomUUID();
+    const claimed = await this.store.claimWave(sender, this.linkSince(), token);
+    if (this.waveQualifies(claimed)) {
+      return this.open(input, undefined, sender, true, { token, members: claimed });
+    }
+    await this.store.releaseWaveClaim(token);
+    if (!claimed.some(member => member.campaignSignature === input.match.signature)) {
+      const joined = await this.awaitWaveIncident(input.match.signature);
+      if (joined) {
+        return this.update(joined, input, sender);
+      }
+    }
+    return 'below_threshold';
+  }
+
+  /** The incident another invocation is opening with this campaign in it, once it is linked */
+  private async awaitWaveIncident(signature: string): Promise<CampaignIncident | undefined> {
+    for (let attempt = 0; attempt < WAVE_CLAIM_WAIT_ATTEMPTS; attempt++) {
+      await this.sleep(WAVE_CLAIM_WAIT_MS);
+      const incident = await this.store.getIncidentByWaveMember(signature);
+      if (incident) {
+        return incident;
+      }
+    }
+    return undefined;
+  }
+
+  /** What the incident email says about a wave of two or more campaigns */
+  private waveSummary(
+    sender: string,
+    members: WaveMember[]
+  ):
+    | { wave: IncidentWave; reporters: string[]; reports: number; anchors: RemovalAnchor[] }
+    | undefined {
+    const campaigns = new Map<string, WaveMember>();
+    for (const member of members) {
+      campaigns.set(member.campaignSignature, member);
+    }
+    if (campaigns.size < 2) {
+      return undefined;
+    }
+    const totals = waveTotals(members);
+    const subjects = [...campaigns.values()]
+      .map(member => member.subject)
+      .filter((subject): subject is string => !!subject)
+      .slice(0, MAX_WAVE_SUBJECTS);
+    return {
+      wave: {
+        senderAddress: sender,
+        campaigns: campaigns.size,
+        subjects,
+        reports: totals.reports,
+        reporters: totals.reporters.length,
+        windowHours: this.linkWindowHours,
+      },
+      reporters: totals.reporters,
+      reports: totals.reports,
+      anchors: members.flatMap(member => member.anchors ?? []),
+    };
+  }
+
+  /**
+   * Add the sender's whole wave to the reach: blast radius in sender-only
+   * mode over the wave's window (the earliest known delivery or reported
+   * copy minus the spread, to the latest plus the spread, at most a day),
+   * so copies with subjects nobody reported are found too. Only once a
+   * reported copy from that sender is confirmed (an anchor: the From
+   * address Exchange stored), so a sender claimed only in a forward's text
+   * never widens who the incident reaches. Returns the reach unchanged
+   * without the lookup, or when it gives nothing usable.
+   */
+  private async withWaveReach(
+    reach: IncidentReach,
+    summary: IncidentSummary,
+    sender: string,
+    members: WaveMember[],
+    input: CampaignReportInput
+  ): Promise<IncidentReach> {
+    if (!this.deps.senderWaveLookup || !input.blastRadiusEnabled) {
+      return reach;
+    }
+    const spread = this.liveRules.sameMessageSpreadMinutes * 60_000;
+    const points = anchorsOf(summary)
+      .filter(anchor => anchor.senderAddress === sender)
+      .map(anchor => Date.parse(anchor.receivedAt));
+    if (points.length === 0) {
+      return reach;
+    }
+    const delivered = Date.parse(firstDelivery(reach) ?? '');
+    if (Number.isFinite(delivered)) {
+      points.push(delivered);
+    }
+    const reported = members.flatMap(member => [
+      member.firstReportAt.getTime(),
+      member.lastReportAt.getTime(),
+    ]);
+    const known = points.filter(Number.isFinite);
+    const now = this.now().getTime();
+    if (known.length === 0) {
+      return reach;
+    }
+    const earliest = Math.min(...known);
+    const latest = Math.max(...known, ...reported);
+    let to = Math.min(now, latest + spread);
+    let from = earliest - spread;
+    if (!Number.isFinite(from) || !Number.isFinite(to)) {
+      return reach;
+    }
+    if (to - from > MAX_WAVE_LOOKUP_MS) {
+      from = to - MAX_WAVE_LOOKUP_MS;
+    }
+    if (to < from) {
+      to = from;
+    }
+    const report = await this.deps.senderWaveLookup(
+      { senderAddress: sender, receivedFrom: new Date(from), receivedTo: new Date(to) },
+      input.getRemainingMs?.()
+    );
+    logger.info('Sender-wave lookup finished', {
+      status: report.status,
+      recipients: report.totals?.recipients ?? 0,
+      campaigns: new Set(members.map(member => member.campaignSignature)).size,
+    });
+    return report.status === 'complete' || report.status === 'partial'
+      ? mergeReach(reach, report, true)
+      : reach;
+  }
+
+  /** This report's confirmed anchor, marked with whether its verdict was malicious */
+  private reportAnchor(input: CampaignReportInput): RemovalAnchor | undefined {
+    const found = this.anchorOf(input);
+    return found
+      ? { ...found, malicious: MALICIOUS_VERDICTS.includes(input.risk.verdict as ThreatVerdict) }
+      : undefined;
+  }
+
+  /** The subject this report names (the lookup's, the forwarded block's, or its own minus FW:) */
+  private reportedSubject(input: CampaignReportInput): string {
+    const forwarded = input.emailData.forwardedHeaders ?? {};
+    return (
+      input.blastRadius?.criteria?.subject ??
+      forwarded['Original-Subject'] ??
+      (input.emailData.subject ?? '').replace(FORWARD_PREFIX, '').trim()
+    );
+  }
+
+  private summaryFrom(
+    input: CampaignReportInput,
+    previous?: IncidentSummary,
+    wave?: { wave: IncidentWave; reporters: string[]; anchors?: RemovalAnchor[] },
+    /** This report's own reporters, when not its campaign's (a linked campaign, a wave) */
+    reportersOverride?: string[]
+  ): IncidentSummary {
     const forwarded = input.emailData.forwardedHeaders ?? {};
     const sender = senderParts(forwarded['Original-From']);
     const criteria = input.blastRadius?.criteria;
-    const subject =
-      criteria?.subject ??
-      forwarded['Original-Subject'] ??
-      (input.emailData.subject ?? '').replace(FORWARD_PREFIX, '').trim();
+    const subject = this.reportedSubject(input);
     const nowIso = this.now().toISOString();
-    const anchor = previous?.removalAnchor ?? this.anchorOf(input);
+    const reportAnchor = this.reportAnchor(input);
+    // The wave's earlier reports (before the incident) kept their reported
+    // copies on their campaign's row; this report's comes last
+    const anchors = previous ? anchorsOf(previous) : [];
+    for (const candidate of [...(wave?.anchors ?? []), ...(reportAnchor ? [reportAnchor] : [])]) {
+      if (
+        anchors.length < MAX_INCIDENT_ANCHORS &&
+        !anchors.some(known => sameAnchor(known, candidate))
+      ) {
+        anchors.push(candidate);
+      }
+    }
+    const anchor =
+      previous?.removalAnchor ??
+      [...anchors].sort((a, b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt))[0];
+    const reporters = new Set(
+      [
+        ...(previous?.reporters ?? []),
+        ...(reportersOverride ?? input.campaign.uniqueRecipients ?? []),
+        ...(wave?.reporters ?? []),
+      ].map(address => address.trim().toLowerCase())
+    );
     // A malicious verdict, once the incident has one, is never downgraded by
     // a later report's (say a `suspicious` one): the strongest assessment so
     // far stands. A false positive closes the incident instead.
@@ -578,9 +972,7 @@ export class CampaignResponseService {
           ? input.campaign.firstSeenAt.toISOString()
           : nowIso),
       lastReportAt: nowIso,
-      reporters: (input.campaign.uniqueRecipients ?? [])
-        .map(address => address.trim().toLowerCase())
-        .slice(0, 200),
+      reporters: [...reporters].slice(0, 200),
       ...((input.analysisId ?? previous?.analysisId)
         ? { analysisId: input.analysisId ?? previous?.analysisId }
         : {}),
@@ -590,6 +982,9 @@ export class CampaignResponseService {
       ...(previous?.openedOnReach ? { openedOnReach: previous.openedOnReach } : {}),
       // The first confirmed anchor is kept; a later report never replaces it
       ...(anchor ? { removalAnchor: anchor } : {}),
+      // Every confirmed anchor, the store only adds to the list
+      ...(anchors.length ? { removalAnchors: anchors } : {}),
+      ...((wave?.wave ?? previous?.wave) ? { wave: wave?.wave ?? previous?.wave } : {}),
       ...(previous?.teamConfirmedBy ? { teamConfirmedBy: previous.teamConfirmedBy } : {}),
     };
   }
@@ -614,14 +1009,50 @@ export class CampaignResponseService {
    */
   private async open(
     input: CampaignReportInput,
-    onReach?: ReachBasis
+    onReach?: ReachBasis,
+    sender?: string,
+    byWave = false,
+    claim?: { token: string; members: WaveMember[] }
   ): Promise<CampaignResponseOutcome> {
-    const reach = mergeReach(undefined, input.blastRadius, input.blastRadiusEnabled);
-    const base = this.summaryFrom(input);
-    const summary = this.withDelivery(
-      onReach ? { ...base, detectedBy: reachDetectedBy(onReach), openedOnReach: onReach } : base,
-      reach
+    // The sender's other campaigns in the window that no incident has yet,
+    // claimed so that no other invocation opens a second incident for them:
+    // they become part of this one
+    let token = claim?.token;
+    let members = claim?.members ?? [];
+    if (sender && !claim) {
+      token = randomUUID();
+      members = await this.store.claimWave(sender, this.linkSince(), token);
+      if (!members.some(member => member.campaignSignature === input.match.signature)) {
+        // Another report holds this campaign's row: it is opening the wave
+        const joined = await this.awaitWaveIncident(input.match.signature);
+        if (joined) {
+          await this.store.releaseWaveClaim(token);
+          return this.update(joined, input, sender);
+        }
+      }
+    }
+    const wave = sender ? this.waveSummary(sender, members) : undefined;
+    let reach = mergeReach(undefined, input.blastRadius, input.blastRadiusEnabled);
+    // A wave counts its own reports and reporters, in the window; the
+    // campaign's lifetime reporters belong to its own threshold only
+    const base = this.summaryFrom(
+      input,
+      undefined,
+      wave,
+      byWave ? (wave?.reporters ?? []) : undefined
     );
+    const detected = onReach
+      ? { ...base, detectedBy: reachDetectedBy(onReach), openedOnReach: onReach }
+      : byWave && wave
+        ? {
+            ...base,
+            detectedBy: `employee reports from one sender address: ${wave.reports} report(s) from ${wave.reporters.length} people across ${wave.wave.campaigns} different subjects within ${this.linkWindowHours} hours (the report-count threshold, counted across the sender's campaigns)`,
+          }
+        : base;
+    let summary = this.withDelivery(detected, reach);
+    const reportCount = byWave
+      ? (wave?.reports ?? input.match.detectionCount)
+      : Math.max(input.match.detectionCount, wave?.reports ?? 0);
     const { incident, created } = await this.store.createIncident({
       campaignId: input.campaign.id,
       campaignSignature: input.match.signature,
@@ -629,11 +1060,40 @@ export class CampaignResponseService {
       trigger: 'reports',
       summary,
       reach,
-      reportCount: input.match.detectionCount,
+      reportCount,
     });
     if (!created) {
-      // Another report opened it a moment ago (either trigger): join it
-      return this.update(incident, input);
+      // Another report opened it a moment ago (either trigger): join it,
+      // with the campaigns this one claimed
+      if (sender && token) {
+        await this.store.linkWaveMembers(incident.id, sender, [
+          ...new Set([input.match.signature, ...members.map(member => member.campaignSignature)]),
+        ]);
+        await this.store.releaseWaveClaim(token);
+      }
+      return this.update(incident, input, sender);
+    }
+    if (sender) {
+      const signatures = [
+        ...new Set([input.match.signature, ...members.map(member => member.campaignSignature)]),
+      ];
+      const linked = await this.store.linkWaveMembers(incident.id, sender, signatures);
+      if (wave && linked > 1) {
+        await this.store.appendAudit({
+          incidentId: incident.id,
+          event: 'campaign_linked',
+          actor: PHISHY,
+          detail: { basis: 'sender_address', campaigns: linked - 1 },
+        });
+        emitCampaignResponseMetric('CampaignsLinkedBySender', linked - 1);
+      }
+      if (wave) {
+        reach = await this.withWaveReach(reach, summary, sender, members, input);
+        summary = this.withDelivery(summary, reach);
+        await this.store.updateIncident(incident.id, { reach, summary });
+        incident.reach = reach;
+        incident.summary = summary;
+      }
     }
     await this.store.appendAudit({
       incidentId: incident.id,
@@ -641,7 +1101,8 @@ export class CampaignResponseService {
       actor: PHISHY,
       detail: {
         trigger: 'reports',
-        basis: onReach ? 'reach' : 'report_count',
+        basis: onReach ? 'reach' : byWave ? 'sender_wave' : 'report_count',
+        ...(wave ? { waveCampaigns: wave.wave.campaigns } : {}),
         reports: incident.reportCount,
         recipients: reach.totals.recipients,
         ...(onReach
@@ -654,11 +1115,11 @@ export class CampaignResponseService {
       },
     });
     emitCampaignResponseMetric('CampaignIncidentsOpened', 1, {
-      Trigger: onReach ? 'reach' : 'reports',
+      Trigger: onReach ? 'reach' : byWave ? 'sender_wave' : 'reports',
     });
     logger.info('Campaign incident opened', {
       incidentId: incident.id,
-      basis: onReach ? 'reach' : 'report_count',
+      basis: onReach ? 'reach' : byWave ? 'sender_wave' : 'report_count',
       reports: incident.reportCount,
       recipients: reach.totals.recipients,
       reachStatus: reach.status,
@@ -671,9 +1132,9 @@ export class CampaignResponseService {
       getRemainingMs: input.getRemainingMs,
     });
     // `alert_sent_at` means the campaign crossed the report-count threshold
-    // and was handled. An incident opened on reach has not crossed it, so it
-    // is marked later, by the report that does (see `update`)
-    if (input.campaign.id && !onReach) {
+    // and was handled. An incident opened on reach (or on a sender wave) has
+    // not crossed it, so it is marked later, by the report that does
+    if (input.campaign.id && !onReach && !byWave) {
       await this.deps.markCampaignAlerted(input.campaign.id);
     }
     return 'opened';
@@ -681,35 +1142,71 @@ export class CampaignResponseService {
 
   private async update(
     stored: CampaignIncident,
-    input: CampaignReportInput
+    input: CampaignReportInput,
+    sender?: string,
+    linkedNow = false
   ): Promise<CampaignResponseOutcome> {
-    const reportCount = Math.max(input.match.detectionCount, stored.reportCount);
+    // A report of a campaign linked by sender counts through the wave's
+    // totals; its own campaign's count is not the incident's
+    const members = sender ? await this.store.waveOf(stored.id) : [];
+    const wave = sender ? this.waveSummary(sender, members) : undefined;
+    const own = input.match.signature === stored.campaignSignature;
+    const reportCount = Math.max(
+      stored.reportCount,
+      own ? input.match.detectionCount : 0,
+      wave?.reports ?? 0
+    );
     if (stored.status !== 'open') {
       await this.store.updateIncident(stored.id, { reportCount });
       return 'incident_closed';
     }
-    const reach = mergeReach(stored.reach, input.blastRadius, input.blastRadiusEnabled);
-    const summary = this.withDelivery(this.summaryFrom(input, stored.summary), reach);
+    let reach = mergeReach(stored.reach, input.blastRadius, input.blastRadiusEnabled);
+    // A linked campaign's lifetime reporters are not this incident's: only
+    // this report's own reporter (and the wave's) are added
+    const reporter = this.reporterOf(input);
+    let summary = this.withDelivery(
+      this.summaryFrom(input, stored.summary, wave, own ? undefined : reporter ? [reporter] : []),
+      reach
+    );
+    const senderAnchors = (incidentSummary: IncidentSummary): number =>
+      anchorsOf(incidentSummary).filter(anchor => anchor.senderAddress === sender).length;
+    if (sender && wave && (linkedNow || senderAnchors(summary) > senderAnchors(stored.summary))) {
+      // A new subject joined the wave, or another reported copy from the
+      // sender was confirmed (a first one, or a wider window): look at the
+      // sender's whole window again
+      reach = await this.withWaveReach(reach, summary, sender, members, input);
+      summary = this.withDelivery(summary, reach);
+    }
     await this.store.updateIncident(stored.id, { reach, summary, reportCount });
-    if (!stored.summary.removalAnchor || !stored.summary.teamConfirmedBy) {
-      // The store keeps the first anchor and confirmation written (another
-      // report, or a "confirmed phishing" reply, may have set one since this
-      // report read the incident): plan from what is stored, never ours
-      const fresh = await this.store.getIncident(stored.id);
-      const kept = fresh?.summary.removalAnchor;
-      if (kept) {
-        summary.removalAnchor = kept;
-      } else {
-        delete summary.removalAnchor;
-      }
-      if (fresh?.summary.teamConfirmedBy) {
-        summary.teamConfirmedBy = fresh.summary.teamConfirmedBy;
-      }
+    // The store keeps the first anchor and confirmation written, and only
+    // adds to the anchor list (another report, or a "confirmed phishing"
+    // reply, may have changed them since this report read the incident):
+    // plan from what is stored, never ours
+    const fresh = await this.store.getIncident(stored.id);
+    const kept = fresh?.summary.removalAnchor;
+    if (kept) {
+      summary.removalAnchor = kept;
+    } else {
+      delete summary.removalAnchor;
+    }
+    if (fresh?.summary.removalAnchors?.length) {
+      summary.removalAnchors = fresh.summary.removalAnchors;
+    } else {
+      delete summary.removalAnchors;
+    }
+    if (fresh?.summary.teamConfirmedBy) {
+      summary.teamConfirmedBy = fresh.summary.teamConfirmedBy;
     }
     const incident: CampaignIncident = { ...stored, reach, summary, reportCount };
     // This report made the incident qualify for removal (its anchor, or its
     // malicious verdict): a removal can be proposed for the first time
     const qualified = this.qualifiesForRemoval(incident) && !this.qualifiesForRemoval(stored);
+    // Two people's reported copies from one sender with different subjects
+    // are now confirmed: the removal can cover the sender's whole wave
+    const waveQualified =
+      !qualified && this.senderWave(incident) !== undefined && !this.senderWave(stored);
+    const moreAnchors =
+      !qualified && !waveQualified && anchorsOf(summary).length > anchorsOf(stored.summary).length;
     if (stored.summary.openedOnReach && input.match.shouldAlert && input.campaign.id) {
       // The reach-opened incident has now crossed the report-count threshold
       // too: record it as the report-count trigger would have
@@ -745,6 +1242,21 @@ export class CampaignResponseService {
         'This incident now qualifies for removal of the remaining copies, so a removal is proposed below.'
       );
     }
+    if (linkedNow && wave) {
+      changes.push(
+        `A report with another subject from the same sender was linked to this incident (${wave.wave.campaigns} different subjects from that sender so far).`
+      );
+    }
+    if (waveQualified) {
+      changes.push(
+        "Reported copies with different subjects from the same sender are now confirmed in two people's mailboxes, so the removal below covers every email from that sender in the wave's window, whatever its subject."
+      );
+    }
+    if (moreAnchors) {
+      changes.push(
+        "Another reported copy was confirmed in a reporter's own mailbox, so the removal below also covers the copies that match it."
+      );
+    }
     if (changes.length === 0) {
       return 'unchanged';
     }
@@ -753,7 +1265,7 @@ export class CampaignResponseService {
     // An incident whose first email has not gone yet (a report racing the one
     // that opened it) counts from its creation, so it is not emailed twice
     const last = (incident.lastUpdateSentAt ?? incident.createdAt).getTime();
-    if (!released && !qualified && this.now().getTime() - last < intervalMs) {
+    if (!released && !qualified && !waveQualified && this.now().getTime() - last < intervalMs) {
       // Folded into the next update; proposals are not changed without one.
       // A release is never deferred: it is decided on this transition only.
       // Nor is qualifying for removal: it happens once per incident, and the
@@ -831,6 +1343,24 @@ export class CampaignResponseService {
         reportCount: 0,
       });
       const ids = { incidentId: incident.id, reference: incident.reference };
+      // With linkBySender, the scan's wave is recorded under its sender, so a
+      // report of the same sender with another subject joins this incident.
+      // No reports are counted: the scan is not a report
+      const waveSender = sender.address?.toLowerCase();
+      if (
+        this.config.linkBySender &&
+        waveSender &&
+        !isSafeRecipient(waveSender, this.deps.safeDomains) &&
+        (await this.store.recordWaveSighting({
+          campaignSignature: signature,
+          senderAddress: waveSender,
+          subject: input.subject.slice(0, 300),
+          reports: 0,
+          windowStart: this.linkSince(),
+        }))
+      ) {
+        await this.store.linkWaveMembers(incident.id, waveSender, [signature]);
+      }
       if (!created) {
         return { ...ids, created: false, email: await this.fanoutSighting(incident, input) };
       }

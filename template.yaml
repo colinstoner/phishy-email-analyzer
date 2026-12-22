@@ -117,6 +117,33 @@ Parameters:
       member replies with the approval line), auto (sent as soon as at least two
       people have reported the campaign) or off. Used only when
       CampaignResponseEnabled is true.
+  CampaignResponseLinkBySender:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+    Description: >
+      Link malicious reports by their exact sender address, so a wave that
+      gives every recipient its own subject is one incident (needs
+      migrations/007_sender_waves.sql). Used only when CampaignResponseEnabled
+      is true.
+  CampaignRemovalSenderWave:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+    Description: >
+      The sender-wave removal rule: once two people's reported copies from one
+      sender with different subjects are confirmed, a removal covers every
+      email from that sender in the wave's window, whatever its subject. Used
+      only with CampaignRemovalMode live and CampaignResponseLinkBySender true.
+  GraphFanoutScanMinSubjects:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 100
+    Description: >
+      The fan-out scan's sender pass: a sender with at least this many
+      distinct subjects in the window is judged with its subjects pooled
+      (0 = off; 3 is a reasonable value). Used only when the scan is deployed.
   CampaignResponseReachThreshold:
     Type: Number
     Default: 5
@@ -563,6 +590,7 @@ Resources:
           PHISHY_CAMPAIGN_RESPONSE_AUDIENCE: !If [UseCampaignResponse, !Ref CampaignResponseAudience, !Ref AWS::NoValue]
           PHISHY_CAMPAIGN_RESPONSE_EMPLOYEE_WARNING: !If [UseCampaignResponse, !Ref CampaignResponseEmployeeWarning, !Ref AWS::NoValue]
           PHISHY_CAMPAIGN_RESPONSE_REACH_THRESHOLD: !If [UseCampaignResponse, !Ref CampaignResponseReachThreshold, !Ref AWS::NoValue]
+          PHISHY_CAMPAIGN_RESPONSE_LINK_BY_SENDER: !If [UseCampaignResponse, !Ref CampaignResponseLinkBySender, !Ref AWS::NoValue]
           PHISHY_CAMPAIGN_RESPONSE_UPDATE_INTERVAL_MINUTES: !If [UseCampaignResponse, !Ref CampaignResponseUpdateIntervalMinutes, !Ref AWS::NoValue]
           PHISHY_EMAIL_COMMANDS_ENABLED: !If [UseEmailCommands, 'true', !Ref AWS::NoValue]
           PHISHY_ATTACHMENT_ANALYSIS_ENABLED: !If [UseAttachmentAnalysis, 'true', !Ref AWS::NoValue]
@@ -580,6 +608,7 @@ Resources:
           # given no write client ID, no write secret and no access to it.
           PHISHY_CAMPAIGN_RESPONSE_REMOVAL_MODE: !If [UseLiveRemoval, live, !Ref AWS::NoValue]
           PHISHY_GRAPH_WRITE_BROKER_FUNCTION: !If [UseLiveRemoval, !Ref GraphWriteBrokerFunction, !Ref AWS::NoValue]
+          PHISHY_CAMPAIGN_RESPONSE_REMOVAL_SENDER_WAVE: !If [UseLiveRemoval, !Ref CampaignRemovalSenderWave, !Ref AWS::NoValue]
       VpcConfig: !If
         - UseIntelligence
         - SecurityGroupIds:
@@ -697,6 +726,7 @@ Resources:
           PHISHY_GRAPH_SENDER_HISTORY_ENABLED: !Ref GraphSenderHistoryEnabled
           # Set only when the scan is deployed, so turning it off changes nothing here
           PHISHY_GRAPH_FANOUT_SCAN_ENABLED: !If [UseGraphFanoutScan, 'true', !Ref AWS::NoValue]
+          PHISHY_GRAPH_FANOUT_SCAN_MIN_SUBJECTS: !If [UseGraphFanoutScan, !Ref GraphFanoutScanMinSubjects, !Ref AWS::NoValue]
 
   GraphBrokerLogGroup:
     Type: AWS::Logs::LogGroup

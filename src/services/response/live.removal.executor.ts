@@ -16,10 +16,13 @@
  *   approved mailbox; copies new since approval are never included and the
  *   scope is never widened.
  * - Per copy, the check the scope recorded for it (`verify`): its own
- *   Internet Message-ID, the anchor's From address, the SHA-256 of the
- *   anchor's normalized subject and the allowed received window. The write
- *   broker refuses the copy unless all of them still hold. No address or
- *   email text is sent.
+ *   Internet Message-ID, the From address, the SHA-256 of the normalized
+ *   subject and the allowed received window. Under the sender-and-subject
+ *   rule those are one anchor's sender, subject and window; under
+ *   sender-wave eligibility the wave's sender and window and the copy's own
+ *   subject hash. A check that does not say what the scope's basis says is
+ *   not sent. The write broker refuses the copy unless all of them still
+ *   hold. No address or email text is sent.
  * - In batches within the write protocol's bounds, one at a time, while the
  *   main function has time; what is left is reported `not_attempted`.
  *
@@ -56,6 +59,7 @@ import {
   DEFAULT_SAME_MESSAGE_SPREAD_MINUTES,
   anchorWindow,
   computeLiveRemovalScope,
+  computeSenderWaveScope,
 } from './removal.eligibility';
 import { stripAngleBrackets } from '../graph/trace.operations';
 import {
@@ -129,31 +133,43 @@ function toRequest(
   // version also admitted copies on message size: those are never sent
   const allChecks = mailbox.verify ?? [];
   const anchorMessageId = basis?.anchor.internetMessageId;
-  // Either way a check is sent only if it still says what the anchor says:
-  // its sender, its subject hash and its window (defence in depth: the
-  // stored scope is not trusted to be what `computeLiveRemovalScope` wrote)
-  const window = basis
-    ? anchorWindow(basis.anchor, {
-        sameMessageSpreadMinutes:
-          basis.sameMessageSpreadMinutes ?? DEFAULT_SAME_MESSAGE_SPREAD_MINUTES,
-      })
-    : undefined;
+  // Either way a check is sent only if it still says what the basis says
+  // (defence in depth: the stored scope is not trusted to be what
+  // `computeLiveRemovalScope` / `computeSenderWaveScope` wrote): one of the
+  // anchors' sender, subject hash and window, or the wave's sender and
+  // window with a well-formed subject hash of the copy's own
+  const rules = {
+    sameMessageSpreadMinutes:
+      basis?.sameMessageSpreadMinutes ?? DEFAULT_SAME_MESSAGE_SPREAD_MINUTES,
+  };
+  const anchors = basis ? (basis.anchors ?? [basis.anchor]) : [];
   const fromAnchor = (check: LiveCopyCheck): boolean =>
-    basis !== undefined &&
-    window !== undefined &&
-    check.senderAddress === basis.anchor.senderAddress &&
-    check.subjectHash === basis.anchor.subjectHash &&
-    Date.parse(check.receivedFrom) === window.from &&
-    Date.parse(check.receivedTo) === window.to;
+    anchors.some(anchor => {
+      const window = anchorWindow(anchor, rules);
+      return (
+        check.senderAddress === anchor.senderAddress &&
+        check.subjectHash === anchor.subjectHash &&
+        Date.parse(check.receivedFrom) === window.from &&
+        Date.parse(check.receivedTo) === window.to
+      );
+    });
+  const wave = basis?.match === 'sender_wave' ? basis.wave : undefined;
+  const fromWave = (check: LiveCopyCheck): boolean =>
+    check.senderAddress === wave?.senderAddress &&
+    /^[0-9a-f]{64}$/.test(check.subjectHash) &&
+    Date.parse(check.receivedFrom) === Date.parse(wave.receivedFrom) &&
+    Date.parse(check.receivedTo) === Date.parse(wave.receivedTo);
   const sameMessage =
-    basis?.match === 'sender_subject'
-      ? allChecks.filter(fromAnchor)
-      : allChecks.filter(
-          check =>
-            anchorMessageId !== undefined &&
-            stripAngleBrackets(check.internetMessageId.trim()) ===
-              stripAngleBrackets(anchorMessageId.trim())
-        );
+    basis?.match === 'sender_wave'
+      ? allChecks.filter(fromWave)
+      : basis?.match === 'sender_subject'
+        ? allChecks.filter(fromAnchor)
+        : allChecks.filter(
+            check =>
+              anchorMessageId !== undefined &&
+              stripAngleBrackets(check.internetMessageId.trim()) ===
+                stripAngleBrackets(anchorMessageId.trim())
+          );
   const checks = new Map(sameMessage.map(check => [check.messageId, check]));
   const stillNamed = new Set(mailbox.messageIds);
   const notSameMessage = allChecks.filter(
@@ -337,21 +353,37 @@ export class LiveRemovalExecutor implements RemovalExecutor {
   }
 
   private newEligibleSinceApproval(approved: RemovalScope, current: IncidentReach): number {
-    // Only for a scope computed under today's rule: a scope approved under
+    // Only for a scope computed under today's rules: a scope approved under
     // the earlier one left other Message-IDs out on purpose
-    if (approved.live?.match !== 'sender_subject') {
+    const live = approved.live;
+    if (live?.match !== 'sender_subject' && live?.match !== 'sender_wave') {
       return 0;
     }
     const named = new Set(approved.mailboxes.flatMap(m => m.messageIds));
-    const now = computeLiveRemovalScope(
-      current,
-      { maxMailboxes: Number.MAX_SAFE_INTEGER, maxMessages: Number.MAX_SAFE_INTEGER },
-      approved.live.anchor,
-      {
-        sameMessageSpreadMinutes:
-          approved.live.sameMessageSpreadMinutes ?? DEFAULT_SAME_MESSAGE_SPREAD_MINUTES,
-      }
-    );
+    const unlimited = {
+      maxMailboxes: Number.MAX_SAFE_INTEGER,
+      maxMessages: Number.MAX_SAFE_INTEGER,
+    };
+    const rules = {
+      sameMessageSpreadMinutes:
+        live.sameMessageSpreadMinutes ?? DEFAULT_SAME_MESSAGE_SPREAD_MINUTES,
+    };
+    const anchors = live.anchors ?? [live.anchor];
+    const now =
+      live.match === 'sender_wave' && live.wave
+        ? computeSenderWaveScope(
+            current,
+            unlimited,
+            {
+              senderAddress: live.wave.senderAddress,
+              anchors,
+              from: Date.parse(live.wave.receivedFrom),
+              to: Date.parse(live.wave.receivedTo),
+              anchorSubjects: live.wave.anchorSubjects,
+            },
+            rules
+          )
+        : computeLiveRemovalScope(current, unlimited, anchors, rules);
     return now.mailboxes.flatMap(m => m.messageIds).filter(id => !named.has(id)).length;
   }
 
@@ -437,7 +469,7 @@ export class LiveRemovalExecutor implements RemovalExecutor {
     }
     if (detail.newSinceApproval > 0) {
       lines.push(
-        `${detail.newSinceApproval} further copy(ies) matching the reported email's sender, subject and time were found that the approved scope does not name; they were not included (a new approval would be needed).`
+        `${detail.newSinceApproval} further copy(ies) matching the approved rule (sender, subject and time) were found that the approved scope does not name; they were not included (a new approval would be needed).`
       );
     }
     if (detail.errors.shown.length > 0) {

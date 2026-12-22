@@ -191,9 +191,40 @@ describe('ResponseStore', () => {
     // One statement: under concurrency Postgres re-evaluates it on the row
     // another writer just committed, so the first anchor written survives
     expect(calls[0].text).toContain(
-      "summary = $1::jsonb || jsonb_strip_nulls(jsonb_build_object('removalAnchor', summary->'removalAnchor', 'teamConfirmedBy', summary->'teamConfirmedBy'))"
+      "summary = $1::jsonb || jsonb_strip_nulls(jsonb_build_object('removalAnchor', summary->'removalAnchor', 'teamConfirmedBy', summary->'teamConfirmedBy', 'removalAnchors', (SELECT jsonb_agg(anchor) FROM (SELECT DISTINCT ON (anchor->>'mailboxId', anchor->>'messageId') anchor FROM jsonb_array_elements(COALESCE(summary->'removalAnchors', '[]'::jsonb) || COALESCE($1::jsonb->'removalAnchors', '[]'::jsonb)) AS anchor ORDER BY anchor->>'mailboxId', anchor->>'messageId', anchor->>'receivedAt') AS anchors)))"
     );
     expect(calls[0].params[0]).toBe(JSON.stringify({ removalAnchor: { messageId: 'b' } }));
+  });
+
+  it('sender-wave methods degrade without migration 007, and never throw into the pipeline', async () => {
+    resetResponseStoreWarning();
+    const missing = jest.fn(async () => {
+      throw pgError('42P01');
+    });
+    const store = new ResponseStore({ query: missing });
+    await expect(
+      store.recordWaveSighting({
+        campaignSignature: 's',
+        senderAddress: 'x@example.net',
+        reports: 1,
+        windowStart: new Date(0),
+      })
+    ).resolves.toBe(false);
+    await expect(store.unlinkedWave('x@example.net', new Date(0))).resolves.toEqual([]);
+    await expect(store.findOpenWaveIncident('x@example.net', new Date(0))).resolves.toBe(undefined);
+    await expect(store.linkWaveMembers('i1', 'x@example.net', ['s'])).resolves.toBe(0);
+    await expect(store.waveOf('i1')).resolves.toEqual([]);
+    await expect(store.claimWave('x@example.net', new Date(0), 't')).resolves.toEqual([]);
+  });
+
+  it('links nothing, without a query, for no campaigns; parameterizes the sender', async () => {
+    const { calls, db } = fakeDb([[{ campaign_signature: 's' }]]);
+    const store = new ResponseStore(db);
+    expect(await store.linkWaveMembers('i1', 'x@example.net', [])).toBe(0);
+    expect(calls).toEqual([]);
+    expect(await store.linkWaveMembers('i1', 'x@example.net', ['s'])).toBe(1);
+    expect(calls[0].params).toEqual(['i1', 'x@example.net', ['s']]);
+    expect(calls[0].text).toContain('AND incident_id IS NULL');
   });
 
   it('expires and cancels with conditional updates', async () => {

@@ -436,6 +436,7 @@ export const FanoutScanResultSchema = z
             .max(10_000),
           recipientsOmitted: Count,
           facts: SenderHistoryFactsSchema,
+          pooledSubjects: Count.optional(),
         })
       )
       .max(1000),

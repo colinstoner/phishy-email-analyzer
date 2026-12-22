@@ -17,6 +17,7 @@ import {
   isInternalAddress,
   listMessageTracePage,
   selectCandidates,
+  selectSenderCandidates,
   statusBucket,
 } from '../../../../src/services/graph';
 import { graphPath } from '../../../../src/services/graph/graph.request';
@@ -63,6 +64,42 @@ function service(tenant = takeoverTenant()): {
   const graph = fakeGraph([responder]);
   return { scan: new FanoutScanService(graph.client, SETTINGS, deps), graph, responder };
 }
+
+describe('the sender pass (a subject per recipient)', () => {
+  const perRecipient = (count: number, sender = SENDER) =>
+    Array.from({ length: count }, (_, i) =>
+      traceRow(sender, `target${i}@example.com`, NOW - 60_000 + i * 1000, {
+        subject: `Mastering Topic ${i} #AB${1000 + i}`,
+      })
+    );
+
+  it('pools one sender’s subjects into one candidate when they reach the minimum together', () => {
+    const { groups } = groupInboundRows(perRecipient(16), INTERNAL_DOMAINS);
+    expect(selectCandidates(groups, 15)).toEqual([]);
+    const [pooled, ...rest] = selectSenderCandidates(groups, 15, 3);
+    expect(rest).toEqual([]);
+    expect(pooled).toMatchObject({ senderAddress: SENDER, pooledSubjects: 16, subjectKey: '' });
+    expect(pooled.recipients.size).toBe(16);
+    expect(pooled.subject).toBe('Mastering Topic 0 #AB1000');
+  });
+
+  it('is off at 0, needs the minimum of subjects, and leaves a per-subject wave to the per-subject pass', () => {
+    const { groups } = groupInboundRows(perRecipient(16), INTERNAL_DOMAINS);
+    expect(selectSenderCandidates(groups, 15, 0)).toEqual([]);
+    expect(selectSenderCandidates(groups, 15, 17)).toEqual([]);
+    const oneSubject = groupInboundRows(
+      [
+        ...perRecipient(4),
+        ...Array.from({ length: 15 }, (_, i) =>
+          traceRow(SENDER, `team${i}@example.com`, NOW - 30_000, { subject: SUBJECT })
+        ),
+      ],
+      INTERNAL_DOMAINS
+    ).groups;
+    expect(selectCandidates(oneSubject, 15)).toHaveLength(1);
+    expect(selectSenderCandidates(oneSubject, 15, 3)).toEqual([]);
+  });
+});
 
 describe('grouping', () => {
   it('knows internal addresses by domain and subdomain only', () => {

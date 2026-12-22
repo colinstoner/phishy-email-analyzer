@@ -146,7 +146,12 @@ function seenRows(input: FanoutAlertInput): Fact[] {
   const { flag } = input;
   const rows: Fact[] = [
     { label: 'Sender (from mail flow)', value: flag.senderAddress },
-    { label: 'Subject (from mail flow)', value: flag.subject || '(no subject)' },
+    {
+      label: 'Subject (from mail flow)',
+      value: flag.pooledSubjects
+        ? `${flag.pooledSubjects} different subjects (one per recipient), the first: ${flag.subject || '(no subject)'}`
+        : flag.subject || '(no subject)',
+    },
     { label: 'First seen', value: when(input, input.waveFirstSeen) },
     { label: 'Latest in this scan', value: when(input, flag.lastSeen) },
     {

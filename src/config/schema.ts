@@ -189,8 +189,31 @@ const CampaignResponseConfigSchema = z.object({
        * Default 60. The write broker re-checks each copy in anchor ± this.
        */
       sameMessageSpreadMinutes: z.number().int().min(5).max(360).optional(),
+      /**
+       * Live only, and only with `linkBySender`: sender-wave eligibility.
+       * When at least two confirmed anchors from two different reporters'
+       * mailboxes carry the same sender address and different subjects
+       * (each from a malicious report, or the incident confirmed by the
+       * security team), a copy from that sender is eligible whatever its
+       * subject, if it arrived between the first anchor minus
+       * `sameMessageSpreadMinutes` and the last plus the same. Each copy is
+       * recorded with its own Message-ID and subject hash and re-checked by
+       * the write broker. Off by default.
+       */
+      senderWave: z.boolean().optional(),
     })
     .optional(),
+  /**
+   * Link malicious reports by their sender (migration 007): a report whose
+   * campaign (subject) has no incident joins an open incident whose reports
+   * came from the same exact sender address within `linkWindowHours`, and
+   * one sender's campaigns in that window count together toward the
+   * report-count threshold. Catches a wave that gives every recipient its
+   * own subject. Off by default.
+   */
+  linkBySender: z.boolean().optional(),
+  /** How far apart (hours) reports of one sender may be and still be linked (default 4) */
+  linkWindowHours: z.number().int().min(1).max(24).optional(),
   /** Shortest gap between incident updates to the security team */
   updateIntervalMinutes: z.number().int().min(1).max(1440).default(30),
   /**
@@ -405,6 +428,13 @@ const GraphFanoutScanConfigSchema = z.object({
   enabled: z.boolean().default(false),
   /** Minutes each scan's window reaches back before the previous scan's end */
   overlapMinutes: z.number().int().min(1).max(30).default(10),
+  /**
+   * Also judge each external sender across all its subjects in the window:
+   * a sender reaching `fanoutMinRecipients` with at least this many
+   * distinct subjects becomes a candidate (a wave that gives every
+   * recipient its own subject). 0 or unset (the default) turns this pass off.
+   */
+  minSubjects: z.number().int().min(0).max(100).optional(),
   /** Widest window one scan covers; after a longer gap the oldest part is skipped and said so */
   maxWindowMinutes: z.number().int().min(5).max(120).default(60),
   /** Message trace pages (of up to 5000 rows) one scan may read */

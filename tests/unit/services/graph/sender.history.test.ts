@@ -25,6 +25,7 @@ import {
   FANOUT_MIN_TWO_WAY_MESSAGES,
   claimedSenderAddress,
   classifySenderRelationship,
+  POOLED_SUBJECTS_KEY,
   computeSenderHistoryFacts,
   createSenderHistoryService,
   listMessageTracesByRecipient,
@@ -1298,6 +1299,22 @@ describe('fan-out judged on one chosen subject (the fan-out scan)', () => {
     const absent = computeSenderHistoryFacts({ ...input, focusSubjectKey: 'no such subject' });
     expect(absent.burst.sameSubject.recipients.count).toBe(0);
     expect(absent.classification).toBe('established');
+  });
+
+  it('with every subject pooled (the scan’s sender pass), counts a subject-per-recipient wave as one', () => {
+    const perRecipient = Array.from({ length: 16 }, (_, i) =>
+      inboundRow(NOW - HOUR, `target${i}@example.com`, { subject: `Mastering Topic ${i} #AB${i}` })
+    );
+    const input = {
+      ...BASE,
+      inbound: rows([...history(), ...perRecipient]),
+      outbound: rows([reply()]),
+    };
+    // One subject at a time, the wave never fans out
+    expect(computeSenderHistoryFacts(input).burst.sameSubject.recipients.count).toBe(1);
+    const pooled = computeSenderHistoryFacts({ ...input, focusSubjectKey: POOLED_SUBJECTS_KEY });
+    expect(pooled.burst.sameSubject.recipients.count).toBe(16);
+    expect(pooled.classification).toBe('established_with_anomalous_fanout');
   });
 
   describe('a history long enough to need a second page per query', () => {

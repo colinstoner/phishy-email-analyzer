@@ -309,3 +309,25 @@ describe('blast radius identifiers for campaign response', () => {
     ).toBe(false);
   });
 });
+
+describe('blast radius result cache', () => {
+  it('caches a sender-only lookup for exactly its window, a subject lookup by day', () => {
+    const service = new BlastRadiusService({ client: fakeGraph([]).client });
+    const keyOf = (key: Record<string, unknown>): string =>
+      (service as unknown as { cacheKey(key: unknown): string }).cacheKey(key);
+    const from = new Date('2026-12-21T18:00:00.000Z');
+    const wave = (to: string) => ({
+      senderAddress: 'info@examp1e-wave.test',
+      receivedFrom: from,
+      receivedTo: new Date(to),
+    });
+    expect(keyOf(wave('2026-12-21T20:00:00.000Z'))).not.toBe(
+      keyOf(wave('2026-12-21T21:00:00.000Z'))
+    );
+    expect(keyOf(wave('2026-12-21T20:00:00.000Z'))).toBe(keyOf(wave('2026-12-21T20:00:00.000Z')));
+    const subject = (to: string) => ({ ...wave(to), subject: 'Invoice' });
+    expect(keyOf(subject('2026-12-21T20:00:00.000Z'))).toBe(
+      keyOf(subject('2026-12-21T21:00:00.000Z'))
+    );
+  });
+});

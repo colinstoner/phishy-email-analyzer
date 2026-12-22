@@ -320,6 +320,12 @@ async function initializeServices(): Promise<{
     configSet: config.notification.sesConfigSet,
   });
 
+  // Microsoft Graph features (all optional, code-driven and read-only).
+  // Nothing is contacted until the first lookup. In broker mode this builds
+  // no Graph client and holds no Graph credential: the lookups are typed
+  // invocations of the Graph broker function.
+  const graph = createGraphGateway(config);
+
   // Campaign response (off by default): incident email, targeted warning,
   // approved actions. Needs campaign alerts (the trigger) and the database.
   let campaignResponse: CampaignResponseService | undefined;
@@ -342,6 +348,15 @@ async function initializeServices(): Promise<{
         commandsEnabled: !!(config.commands?.enabled && intelligenceDb),
         legacyAlert: (match: CampaignMatch): Promise<boolean> => alerts.sendLegacyAlert(match),
         markCampaignAlerted: (campaignId: string): Promise<void> => alerts.markAlerted(campaignId),
+        // A sender wave's whole window, any subject (linkBySender)
+        ...(graph.blastRadius
+          ? {
+              senderWaveLookup: (
+                key: { senderAddress: string; receivedFrom: Date; receivedTo: Date },
+                remainingMs: number | undefined
+              ): Promise<BlastRadiusReport> => graph.lookupSenderWave(key, { remainingMs }),
+            }
+          : {}),
       });
       logger.info('Campaign response enabled', {
         audience: config.campaignResponse.audience,
@@ -380,12 +395,6 @@ async function initializeServices(): Promise<{
       aiCommandParsing: !!config.agentic?.enabled,
     });
   }
-
-  // Microsoft Graph features (all optional, code-driven and read-only).
-  // Nothing is contacted until the first lookup. In broker mode this builds
-  // no Graph client and holds no Graph credential: the lookups are typed
-  // invocations of the Graph broker function.
-  const graph = createGraphGateway(config);
 
   cachedServices = {
     s3Service,
@@ -945,6 +954,7 @@ async function processEmailEvent(
       analysis,
       emailData,
       ...(storedAnalysisId ? { analysisId: storedAnalysisId } : {}),
+      reporter: emailData.originalForwarder ?? emailData.from_email,
       ...(blastRadiusResult ? { blastRadius: blastRadiusResult } : {}),
       blastRadiusEnabled: services.graph.blastRadius,
       reporterReply,

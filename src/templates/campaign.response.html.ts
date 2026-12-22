@@ -546,12 +546,37 @@ function attackView(incident: CampaignIncident): { facts: Fact[]; reasons: strin
     ...(sender ? [{ label: 'Claimed sender', value: sender }] : []),
     ...(summary.lure ? [{ label: 'Lure', value: displayText(summary.lure, 400) ?? '' }] : []),
     { label: 'Detected by', value: summary.detectedBy },
+    ...waveFacts(summary),
   ];
   const reasons = summary.reasons
     .slice(0, 5)
     .map(reason => displayText(reason, 240))
     .filter((reason): reason is string => !!reason);
   return { facts, reasons };
+}
+
+/** A sender wave: why its campaigns were grouped, and their subjects (defanged) */
+function waveFacts(summary: IncidentSummary): Fact[] {
+  const wave = summary.wave;
+  if (!wave || wave.campaigns < 2) {
+    return [];
+  }
+  const subjects = wave.subjects
+    .slice(0, 10)
+    .map(subject => displayText(subject, 120))
+    .filter((subject): subject is string => !!subject)
+    .map(subject => `"${subject}"`);
+  const more = wave.campaigns - subjects.length;
+  return [
+    {
+      label: 'Grouped by sender',
+      value: `${wave.campaigns} different subjects from the same sender address (${displayText(wave.senderAddress) ?? 'unknown'}) within ${wave.windowHours} hours: ${wave.reports} report(s) from ${wave.reporters} ${wave.reporters === 1 ? 'person' : 'people'}, counted as one incident`,
+    },
+    {
+      label: 'Subjects in this wave',
+      value: `${subjects.join('; ')}${more > 0 ? `; and ${more} more` : ''}`,
+    },
+  ];
 }
 
 function attackText(view: { facts: Fact[]; reasons: string[] }): string[] {
@@ -761,7 +786,9 @@ function describeProposal(
     const basis = scope.live;
     const excluded = basis.excluded
       ? [
-          `${basis.excluded} copy(ies) matched by the lookup but not confirmed to have the reported email's sender, exact subject and arrival time: not included in removal`,
+          basis.match === 'sender_wave'
+            ? `${basis.excluded} copy(ies) found by the lookup but not confirmed to be from the wave's sender within its window: not included in removal`
+            : `${basis.excluded} copy(ies) matched by the lookup but not confirmed to have the reported email's sender, exact subject and arrival time: not included in removal`,
         ]
       : [];
     const all = [...excluded, ...left];
@@ -825,6 +852,13 @@ function liveBasisText(
     legacy > 0
       ? ` ${legacy} of them were proposed by an earlier version because their size matched; they will not be moved.`
       : '';
+  if (basis.match === 'sender_wave' && basis.wave) {
+    return senderWaveText(copies, mailboxes, basis, timeZone);
+  }
+  const anchors = basis.anchors ?? [basis.anchor];
+  if (basis.match === 'sender_subject' && anchors.length > 1) {
+    return anchorsText(copies, mailboxes, basis, anchors, span);
+  }
   // A scope stored by an earlier version names only copies carrying the
   // reported copy's own Message-ID, and is still held to that
   const bySenderAndSubject = basis.match === 'sender_subject';
@@ -840,6 +874,47 @@ function liveBasisText(
     ? 'A legitimate email from the same sender with exactly the same subject that arrived in that window would also be moved: check the sender, subject, number of copies and times before approving.'
     : 'A legitimate email from the same sender with the same subject and the same Message-ID in that window would also be moved: check the sender and subject before approving.';
   return `moves ${copies} copy(ies) in ${mailboxes} mailbox(es) to each person's Deleted Items, ${how}.${legacyNote} The reported copy is the one in the reporter's own mailbox whose Message-ID and subject the reporter's forward names in its own headers, the only message with that ID there, which the reporter forwarded; the write broker re-checks each copy before moving it. ${caution} Nothing is permanently deleted, and each person whose copy is moved gets a short notice.`;
+}
+
+const REMOVAL_CLOSING =
+  'the write broker re-checks each copy before moving it. Nothing is permanently deleted, and each person whose copy is moved gets a short notice.';
+
+/** The sender-and-subject rule with several reported copies: the union of each one's scope */
+function anchorsText(
+  copies: number,
+  mailboxes: number,
+  basis: LiveRemovalBasis,
+  anchors: LiveRemovalBasis['anchor'][],
+  span: string
+): string {
+  const subjects = [...new Map(anchors.map(a => [a.subjectHash, a.subject])).values()]
+    .slice(0, 5)
+    .map(subject => `"${displayText(subject, 120) ?? '(no subject)'}"`);
+  const senders = [...new Set(anchors.map(a => a.senderAddress))]
+    .slice(0, 3)
+    .map(sender => displayText(sender) ?? 'the reported sender');
+  return `moves ${copies} copy(ies) in ${mailboxes} mailbox(es) to each person's Deleted Items: every one has the sender and exactly the subject of one of the ${anchors.length} reported copies (from ${senders.join(', ')}; subject ${subjects.join(' or ')})${span}, and arrived within ${basis.sameMessageSpreadMinutes} minutes of that reported copy. Each reported copy is one in a reporter's own mailbox whose Message-ID and subject the reporter's forward names in its own headers, which the reporter forwarded. A legitimate email from one of those senders with exactly one of those subjects in those windows would also be moved: check the senders, subjects, number of copies and times before approving. ${REMOVAL_CLOSING[0].toUpperCase()}${REMOVAL_CLOSING.slice(1)}`;
+}
+
+/** Sender-wave eligibility: every copy from the wave's sender in its window, any subject */
+function senderWaveText(
+  copies: number,
+  mailboxes: number,
+  basis: LiveRemovalBasis,
+  timeZone: string
+): string {
+  const wave = basis.wave!;
+  const anchors = basis.anchors ?? [basis.anchor];
+  const sender = displayText(wave.senderAddress) ?? 'the reported sender';
+  const from = displayTime(wave.receivedFrom, timeZone) ?? wave.receivedFrom;
+  const to = displayTime(wave.receivedTo, timeZone) ?? wave.receivedTo;
+  const reporters = new Set(anchors.map(a => a.mailboxId)).size;
+  const other = basis.otherSubjectCopies ?? 0;
+  const otherLine =
+    other > 0
+      ? ` ${other} of these copies have a subject nobody reported (the rest share a reported subject).`
+      : ' Every one of these copies shares a reported subject.';
+  return `moves ${copies} copy(ies) in ${mailboxes} mailbox(es) to each person's Deleted Items: every email from ${sender} that arrived between ${from} and ${to}, WHATEVER ITS SUBJECT. This is the sender-wave rule: ${anchors.length} reported copies in ${reporters} different people's mailboxes came from that one sender with ${wave.anchorSubjects} different subjects, so the sender is sending the attack with a subject per recipient; the window runs from ${basis.sameMessageSpreadMinutes} minutes before the first reported copy to ${basis.sameMessageSpreadMinutes} minutes after the last.${otherLine} Any other email from that sender to these mailboxes in that window would also be moved, whatever its subject: check the sender, the window and the number of copies before approving. Each copy is recorded with its own Message-ID and subject, and ${REMOVAL_CLOSING}`;
 }
 
 interface Proposals {

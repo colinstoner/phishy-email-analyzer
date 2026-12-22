@@ -32,8 +32,14 @@ process.env.LOG_LEVEL = 'debug';
 jest.resetModules();
 /* eslint-disable @typescript-eslint/no-require-imports */
 const { createFanoutScanSource } = require('../../../../src/services/graph') as Graph;
-const { blastRadiusEmailFor, fanoutWindow, likelyReporterDomain, runFanoutScan } =
-  require('../../../../src/services/hunting/fanout.job') as Job;
+const {
+  blastRadiusEmailFor,
+  fanoutIncidentInput,
+  fanoutWindow,
+  likelyReporterDomain,
+  runFanoutScan,
+  senderWaveSignature,
+} = require('../../../../src/services/hunting/fanout.job') as Job;
 const { CampaignResponseService } =
   require('../../../../src/services/response/campaign.response.service') as Response;
 const { FakeResponseStore } = require('../response/fake.store') as FakeStoreModule;
@@ -552,6 +558,78 @@ describe('runFanoutScan', () => {
     const html = current.sendEmail.mock.calls[0][2] as string;
     expect(html).toContain('Blast radius (security team only)');
     expect(html).toContain('replied to by 1');
+  });
+
+  it('a pooled (subject-per-recipient) wave looks up the sender’s whole window, not one subject', async () => {
+    const pooled: FanoutScanSource = {
+      mode: current.source.mode,
+      scan: async (request, waitMs) => {
+        const call = await current.source.scan(request, waitMs);
+        return call.ok
+          ? {
+              ok: true,
+              result: {
+                ...call.result,
+                flagged: call.result.flagged.map(f => ({ ...f, pooledSubjects: 16 })),
+              },
+            }
+          : call;
+      },
+    };
+    const report: BlastRadiusReport = {
+      status: 'complete',
+      route: 'trace',
+      totals: { recipients: 1, read: 0, replied: 0, forwarded: 0 },
+      recipients: [],
+      lookedUpAt: new Date(NOW).toISOString(),
+    };
+    const lookupBlastRadius = jest.fn().mockResolvedValue(report);
+    const lookupSenderWave = jest.fn().mockResolvedValue(report);
+    await current.run({
+      source: pooled,
+      graph: { blastRadius: true, lookupBlastRadius, lookupSenderWave },
+    });
+    expect(lookupBlastRadius).not.toHaveBeenCalled();
+    expect(lookupSenderWave).toHaveBeenCalledTimes(1);
+    const [key] = lookupSenderWave.mock.calls[0] as [{ senderAddress: string }];
+    expect(key.senderAddress).toBe(SENDER);
+    expect(current.sendEmail.mock.calls[0][2] as string).toContain('16 different subjects');
+  });
+
+  it('keys a pooled wave’s incident by its sender alone, whatever its earliest subject', () => {
+    const flag = (subject: string) =>
+      ({
+        senderAddress: SENDER,
+        subject,
+        pooledSubjects: 5,
+        windowRecipients: 20,
+        windowMessages: 20,
+        statuses: { delivered: 20, junk: 0, quarantined: 0, failed: 0, other: 0 },
+        recipients: [],
+        facts: {
+          lookbackDays: 30,
+          twoWay: { messages: { count: 1 }, internalSenders: { count: 1 } },
+          history: { recipients: { count: 1 } },
+          burst: { sameSubject: { recipients: { count: 20 }, newRecipients: { count: 20 } } },
+        },
+      }) as never;
+    const wave = {
+      claim: { kind: 'new' } as never,
+      waveRecipients: 20,
+      waveFirstSeen: new Date(NOW).toISOString(),
+      incompleteReasons: [],
+    };
+    const deps = { config: config() };
+    const first = fanoutIncidentInput(deps, flag('Topic 1 #AB1'), wave);
+    const later = fanoutIncidentInput(deps, flag('Topic 9 #AB9'), wave);
+    expect(first.campaignSignature).toBe(senderWaveSignature(SENDER));
+    expect(later.campaignSignature).toBe(first.campaignSignature);
+    expect(first.campaignSignature).not.toBe(
+      computeCampaignSignature(
+        likelyReporterDomain(flag('Topic 1 #AB1'), ['example.com']),
+        'Topic 1 #AB1'
+      )
+    );
   });
 
   it('builds the blast-radius key from the flag, a day either side of the first sighting', () => {

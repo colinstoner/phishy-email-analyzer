@@ -31,6 +31,7 @@ import {
 } from '../../utils/metrics';
 import {
   BLAST_RADIUS_MIN_BUDGET_MS,
+  BlastRadiusKey,
   BlastRadiusLookupOptions,
   BlastRadiusReport,
   blastRadiusBudgetMs,
@@ -206,6 +207,29 @@ export class BrokerGraphGateway implements GraphGateway {
     emailData: ExtractedEmailData,
     options: BlastRadiusLookupOptions
   ): Promise<BlastRadiusReport> {
+    return this.blastRadiusFor(
+      startedAt => deriveBlastRadiusKey(emailData, new Date(startedAt)),
+      options
+    );
+  }
+
+  /**
+   * Blast radius for everything one sender delivered in a window, whatever
+   * the subject (the lookup's sender-only mode): a sender wave's other
+   * subjects. The address and window come from Phishy's own records of the
+   * wave; the address is still hostile and travels only as data.
+   */
+  async lookupSenderWave(
+    key: { senderAddress: string; receivedFrom: Date; receivedTo: Date },
+    options: BlastRadiusLookupOptions
+  ): Promise<BlastRadiusReport> {
+    return this.blastRadiusFor(() => ({ ...key }), options);
+  }
+
+  private async blastRadiusFor(
+    deriveKey: (startedAt: number) => BlastRadiusKey | undefined,
+    options: BlastRadiusLookupOptions
+  ): Promise<BlastRadiusReport> {
     const startedAt = this.now();
     let report: BlastRadiusReport;
     let errors = 0;
@@ -213,7 +237,7 @@ export class BrokerGraphGateway implements GraphGateway {
 
     try {
       const timeBudgetMs = this.settings.blastRadiusTimeBudgetMs;
-      const key = deriveBlastRadiusKey(emailData, new Date(startedAt));
+      const key = deriveKey(startedAt);
       // What this function may wait in all; the broker is asked for less
       const budgetMs = timeBudgetMs === undefined ? 0 : blastRadiusBudgetMs(timeBudgetMs, options);
 

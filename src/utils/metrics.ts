@@ -611,6 +611,7 @@ export type CampaignResponseMetricName =
   | 'CampaignWarningSendFailures'
   | 'CampaignIncidentsOpened'
   | 'CampaignIncidentUpdates'
+  | 'CampaignsLinkedBySender'
   | 'ResponseActionsProposed'
   | 'ResponseActionApprovals'
   | 'ResponseActionApprovalsRejected'
