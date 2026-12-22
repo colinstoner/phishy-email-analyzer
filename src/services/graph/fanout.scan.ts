@@ -129,6 +129,11 @@ export interface FanoutFlag {
   recipientsOmitted: number;
   /** The sender-relationship facts that make the wave anomalous */
   facts: SenderHistoryFacts;
+  /**
+   * The sender pass: this wave is every subject of the sender in the window
+   * pooled, this many distinct ones (`subject` is the earliest)
+   */
+  pooledSubjects?: number;
 }
 
 export interface FanoutScanResult {
@@ -178,6 +183,8 @@ export interface FanoutScanSettings {
   burstWindowHours: number;
   fanoutMinRecipients: number;
   fanoutMultiplier: number;
+  /** The sender pass: distinct subjects a sender needs (0: the pass is off) */
+  minSubjects?: number;
 }
 
 export interface FanoutScanDeps {
@@ -231,6 +238,70 @@ export interface FanoutGroup {
   messages: Set<string>;
   firstMs: number;
   lastMs: number;
+  /**
+   * Set on a sender-pass group: every subject of this sender in the window
+   * pooled, and how many distinct subjects that is. `subject` is then the
+   * earliest one, for display only.
+   */
+  pooledSubjects?: number;
+}
+
+/**
+ * The sender pass: for each external sender with at least `minSubjects`
+ * distinct subjects in the window, one group pooling all of them, when the
+ * pooled recipients reach `minRecipients` and no single-subject group of
+ * that sender already does (that one is judged as it always was). Most
+ * recipients first, like `selectCandidates`.
+ */
+export function selectSenderCandidates(
+  groups: Map<string, FanoutGroup>,
+  minRecipients: number,
+  minSubjects: number
+): FanoutGroup[] {
+  if (minSubjects <= 0) {
+    return [];
+  }
+  const bySender = new Map<string, FanoutGroup[]>();
+  for (const group of groups.values()) {
+    bySender.set(group.senderAddress, [...(bySender.get(group.senderAddress) ?? []), group]);
+  }
+  const pooled: FanoutGroup[] = [];
+  for (const [senderAddress, list] of bySender) {
+    if (list.length < minSubjects || list.some(g => g.recipients.size >= minRecipients)) {
+      continue;
+    }
+    const recipients = new Map<string, keyof FanoutStatusCounts>();
+    const messages = new Set<string>();
+    for (const group of list) {
+      for (const [recipient, status] of group.recipients) {
+        const previous = recipients.get(recipient);
+        if (previous === undefined || STATUS_RANK[status] > STATUS_RANK[previous]) {
+          recipients.set(recipient, status);
+        }
+      }
+      group.messages.forEach(message => messages.add(message));
+    }
+    if (recipients.size < minRecipients) {
+      continue;
+    }
+    const earliest = list.reduce((a, b) => (b.firstMs < a.firstMs ? b : a));
+    pooled.push({
+      senderAddress,
+      subjectKey: '',
+      subject: earliest.subject,
+      recipients,
+      messages,
+      firstMs: earliest.firstMs,
+      lastMs: Math.max(...list.map(g => g.lastMs)),
+      pooledSubjects: list.length,
+    });
+  }
+  return pooled.sort(
+    (a, b) =>
+      b.recipients.size - a.recipients.size ||
+      a.firstMs - b.firstMs ||
+      a.senderAddress.localeCompare(b.senderAddress)
+  );
 }
 
 /**
@@ -345,6 +416,7 @@ function toFlag(group: FanoutGroup, facts: SenderHistoryFacts): FanoutFlag {
       .map(([address, status]) => ({ address, status })),
     recipientsOmitted: Math.max(0, sorted.length - MAX_LISTED_RECIPIENTS),
     facts,
+    ...(group.pooledSubjects ? { pooledSubjects: group.pooledSubjects } : {}),
   };
 }
 
@@ -442,7 +514,12 @@ export class FanoutScanService {
 
       const minRecipients = this.settings.fanoutMinRecipients;
       const { inboundRows, groups } = groupInboundRows(pages.rows, request.internalDomains);
-      const candidates = selectCandidates(groups, minRecipients);
+      // Per subject first (as always), then the sender pass after them: it
+      // spends what the per-subject candidates leave of the allowance
+      const candidates = [
+        ...selectCandidates(groups, minRecipients),
+        ...selectSenderCandidates(groups, minRecipients, this.settings.minSubjects ?? 0),
+      ];
       const maxCandidates = Math.min(request.maxCandidates, FANOUT_MAX_CANDIDATES);
       if (candidates.length > maxCandidates) {
         reasons.add('candidate_limit');
@@ -483,7 +560,9 @@ export class FanoutScanService {
           claimedFrom: candidate.senderAddress,
           claimedDate: new Date(candidate.firstMs).toISOString(),
           budgetMs: Math.min(left, MAX_HISTORY_BUDGET_MS),
-          focusSubject: candidate.subject,
+          ...(candidate.pooledSubjects
+            ? { poolSubjects: true }
+            : { focusSubject: candidate.subject }),
         }));
         const spent = Math.max(0, history.requestsUsed() - before);
         budget.used += spent;
@@ -710,6 +789,7 @@ export function fanoutScanSettings(graph: PhishyConfig['graph']): FanoutScanSett
     burstWindowHours: history?.burstWindowHours ?? 24,
     fanoutMinRecipients: history?.fanoutMinRecipients ?? DEFAULT_FANOUT_MIN_RECIPIENTS,
     fanoutMultiplier: history?.fanoutMultiplier ?? DEFAULT_FANOUT_MULTIPLIER,
+    minSubjects: graph?.fanoutScan?.minSubjects ?? 0,
   };
 }
 

@@ -20,7 +20,15 @@
  *    the reporter's blast-radius row must hold it once, first, with the same
  *    stored values; Exchange's last verb on it must be "forwarded"; its
  *    normalized subject must not be empty.
- * 2. One eligibility rule. A copy is eligible only when ALL hold: it has a
+ * 2. Two eligibility rules and no others (invariant 7).
+ *    The sender-and-subject rule, below: with several anchors the scope is
+ *    the union of each anchor's, every copy held to the anchor it matched.
+ *    The sender-wave rule (`senderWaveOf`, `computeSenderWaveScope`;
+ *    `campaignResponse.removal.senderWave`, off by default): at least two
+ *    anchors from malicious reports in two different reporters' mailboxes,
+ *    one sender, different subjects; then any copy from that sender in the
+ *    wave's window, recorded with its own subject hash.
+ *    Under the sender-and-subject rule a copy is eligible only when ALL hold: it has a
  *    mailbox ID and Graph ID; Exchange stored an Internet Message-ID for it
  *    (its own: recorded so the write broker moves that message and no
  *    other); its From address equals the anchor's (case aside); its
@@ -28,8 +36,7 @@
  *    it arrived within `sameMessageSpreadMinutes` of the anchor. The copy
  *    need NOT carry the anchor's Message-ID: real waves are sent as many
  *    separate messages (one per handful of Bcc recipients) within minutes,
- *    each with its own ID. Missing data is never a match. There is no
- *    setting that loosens this.
+ *    each with its own ID. Missing data is never a match.
  * 3. Copies that fail stay in the reach (warnings are unchanged) and are
  *    counted as excluded, never silently dropped.
  */
@@ -264,24 +271,110 @@ export function copyEligible(
 }
 
 /**
- * The live removal scope: only eligible copies, per mailbox, each with what
- * the write broker must re-verify (the copy's own Message-ID as the lookup
- * recorded it, the anchor's sender and subject hash, and the anchor ±
- * spread window). Same caps and skips as
- * `computeRemovalScope`, plus the count of copies the lookup matched but
- * that are not eligible.
+ * The sender wave a set of anchors supports (sender-wave eligibility,
+ * `campaignResponse.removal.senderWave`), or undefined. It needs at least two
+ * qualifying anchors (from a malicious report, or every anchor once the
+ * security team confirmed the incident) in two DIFFERENT reporters'
+ * mailboxes, with the same sender address and at least two different
+ * subjects, all received within `maxSpanHours` of each other. The window is
+ * the first such anchor minus the spread to the last plus the spread. When
+ * several senders qualify, the one with the most anchors (then the earliest)
+ * is taken: one removal covers one sender.
  */
-export function computeLiveRemovalScope(
+export function senderWaveOf(
+  anchors: RemovalAnchor[],
+  rules: LiveRemovalRules,
+  options: { confirmed: boolean; maxSpanHours: number }
+): SenderWave | undefined {
+  const bySender = new Map<string, RemovalAnchor[]>();
+  for (const anchor of anchors) {
+    if (!options.confirmed && anchor.malicious !== true) {
+      continue;
+    }
+    const at = Date.parse(anchor.receivedAt);
+    if (!anchor.senderAddress || !Number.isFinite(at)) {
+      continue;
+    }
+    bySender.set(anchor.senderAddress, [...(bySender.get(anchor.senderAddress) ?? []), anchor]);
+  }
+  const candidates: SenderWave[] = [];
+  for (const [senderAddress, group] of bySender) {
+    const times = group.map(anchor => Date.parse(anchor.receivedAt));
+    const first = Math.min(...times);
+    const last = Math.max(...times);
+    const mailboxes = new Set(group.map(anchor => anchor.mailboxId));
+    const subjects = new Set(group.map(anchor => anchor.subjectHash));
+    if (
+      mailboxes.size < 2 ||
+      subjects.size < 2 ||
+      last - first > options.maxSpanHours * 3_600_000
+    ) {
+      continue;
+    }
+    const span = rules.sameMessageSpreadMinutes * 60_000;
+    candidates.push({
+      senderAddress,
+      anchors: group,
+      from: first - span,
+      to: last + span,
+      anchorSubjects: subjects.size,
+    });
+  }
+  candidates.sort((a, b) => b.anchors.length - a.anchors.length || a.from - b.from);
+  return candidates[0];
+}
+
+/** A sender wave: the sender, the anchors it rests on and the window every copy is held to */
+export interface SenderWave {
+  senderAddress: string;
+  anchors: RemovalAnchor[];
+  from: number;
+  to: number;
+  anchorSubjects: number;
+}
+
+const SUBJECT_HASH = /^[0-9a-f]{64}$/;
+
+/** Is this copy in the sender wave: its own Message-ID and subject hash, the wave's sender, in the window? */
+export function copyInWave(
+  detail: CopyDetail | undefined,
+  messageId: string,
+  wave: Pick<SenderWave, 'senderAddress' | 'from' | 'to'>
+): boolean {
+  if (detail?.messageId !== messageId) {
+    return false;
+  }
+  if (!detail.internetMessageId || bare(detail.internetMessageId) === '') {
+    return false;
+  }
+  if (!detail.senderAddress || detail.senderAddress !== wave.senderAddress) {
+    return false;
+  }
+  if (!detail.subjectHash || !SUBJECT_HASH.test(detail.subjectHash)) {
+    return false;
+  }
+  const received = Date.parse(detail.receivedAt ?? '');
+  return Number.isFinite(received) && received >= wave.from && received <= wave.to;
+}
+
+/** For one copy: the check it is recorded with, or undefined when it is not eligible */
+type CopyRule = (detail: CopyDetail | undefined, messageId: string) => LiveCopyCheck | undefined;
+
+function collectScope(
   reach: IncidentReach,
   limits: RemovalLimits,
-  anchor: RemovalAnchor,
-  rules: LiveRemovalRules
-): RemovalScope {
+  rule: CopyRule
+): {
+  mailboxes: RemovalMailbox[];
+  messageCount: number;
+  excluded: number;
+  distinct: number;
+  first?: number;
+  last?: number;
+  skipped: RemovalScope['skipped'];
+} {
   const skipped = { noIdentifiers: 0, alreadyPurged: 0, overMailboxCap: 0, overMessageCap: 0 };
   const mailboxes: RemovalMailbox[] = [];
-  const window = anchorWindow(anchor, rules);
-  const receivedFrom = new Date(window.from).toISOString();
-  const receivedTo = new Date(window.to).toISOString();
   let messageCount = 0;
   let excluded = 0;
   let first: number | undefined;
@@ -304,21 +397,12 @@ export function computeLiveRemovalScope(
     const eligible: Array<{ check: LiveCopyCheck; at: number }> = [];
     ids.forEach((id, index) => {
       const detail = recipient.copyDetails?.[index];
-      if (!copyEligible(detail, id, anchor, rules) || !detail?.internetMessageId) {
+      const check = rule(detail, id);
+      if (!check) {
         excluded += 1;
         return;
       }
-      eligible.push({
-        at: Date.parse(detail.receivedAt ?? ''),
-        check: {
-          messageId: id,
-          internetMessageId: detail.internetMessageId,
-          senderAddress: anchor.senderAddress,
-          subjectHash: anchor.subjectHash,
-          receivedFrom,
-          receivedTo,
-        },
-      });
+      eligible.push({ at: Date.parse(detail?.receivedAt ?? ''), check });
     });
     if (eligible.length === 0) {
       continue;
@@ -346,24 +430,142 @@ export function computeLiveRemovalScope(
     });
     messageCount += eligible.length;
   }
+  return { mailboxes, messageCount, excluded, distinct: distinct.size, first, last, skipped };
+}
 
-  const live: LiveRemovalBasis = {
-    anchor,
-    match: 'sender_subject',
-    distinctMessages: distinct.size,
-    sameMessageSpreadMinutes: rules.sameMessageSpreadMinutes,
-    ...(first !== undefined ? { firstReceivedAt: new Date(first).toISOString() } : {}),
-    ...(last !== undefined ? { lastReceivedAt: new Date(last).toISOString() } : {}),
-    excluded,
-  };
+function scopeFrom(
+  reach: IncidentReach,
+  limits: RemovalLimits,
+  collected: ReturnType<typeof collectScope>,
+  live: LiveRemovalBasis
+): RemovalScope {
   return {
     kind: 'remove_messages',
     mode: 'live',
-    live,
-    mailboxes,
-    messageCount,
+    live: {
+      ...live,
+      distinctMessages: collected.distinct,
+      ...(collected.first !== undefined
+        ? { firstReceivedAt: new Date(collected.first).toISOString() }
+        : {}),
+      ...(collected.last !== undefined
+        ? { lastReceivedAt: new Date(collected.last).toISOString() }
+        : {}),
+      excluded: collected.excluded,
+    },
+    mailboxes: collected.mailboxes,
+    messageCount: collected.messageCount,
     limits: { maxMailboxes: limits.maxMailboxes, maxMessages: limits.maxMessages },
-    skipped,
+    skipped: collected.skipped,
     ...(reach.lookedUpAt ? { reachLookedUpAt: reach.lookedUpAt } : {}),
   };
+}
+
+/** The anchors to compute from: one, or several (oldest first), never empty */
+function anchorList(anchors: RemovalAnchor | RemovalAnchor[]): RemovalAnchor[] {
+  const list = Array.isArray(anchors) ? anchors : [anchors];
+  return [...list].sort((a, b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt));
+}
+
+/**
+ * The live removal scope under the sender-and-subject rule: only eligible
+ * copies, per mailbox, each with what the write broker must re-verify. With
+ * several anchors it is the union of each anchor's scope: a copy is
+ * eligible when it matches ANY anchor (that anchor's sender, exact subject
+ * and spread), and is recorded with that anchor's values (the first
+ * matching anchor, oldest first). Same caps and skips as
+ * `computeRemovalScope`, plus the count of copies the lookup matched but
+ * that are not eligible.
+ */
+export function computeLiveRemovalScope(
+  reach: IncidentReach,
+  limits: RemovalLimits,
+  anchors: RemovalAnchor | RemovalAnchor[],
+  rules: LiveRemovalRules
+): RemovalScope {
+  const list = anchorList(anchors);
+  const windows = list.map(anchor => {
+    const window = anchorWindow(anchor, rules);
+    return {
+      anchor,
+      receivedFrom: new Date(window.from).toISOString(),
+      receivedTo: new Date(window.to).toISOString(),
+    };
+  });
+  const collected = collectScope(reach, limits, (detail, id) => {
+    const match = windows.find(w => copyEligible(detail, id, w.anchor, rules));
+    if (!match || !detail?.internetMessageId) {
+      return undefined;
+    }
+    return {
+      messageId: id,
+      internetMessageId: detail.internetMessageId,
+      senderAddress: match.anchor.senderAddress,
+      subjectHash: match.anchor.subjectHash,
+      receivedFrom: match.receivedFrom,
+      receivedTo: match.receivedTo,
+    };
+  });
+  return scopeFrom(reach, limits, collected, {
+    anchor: list[0],
+    ...(list.length > 1 ? { anchors: list } : {}),
+    match: 'sender_subject',
+    sameMessageSpreadMinutes: rules.sameMessageSpreadMinutes,
+    excluded: 0,
+  });
+}
+
+/**
+ * The live removal scope under sender-wave eligibility: every copy from the
+ * wave's sender that arrived in its window, whatever its subject, each
+ * recorded with its OWN Internet Message-ID and subject hash (so the write
+ * broker re-verifies the copy it was shown, not the anchor's subject).
+ * `otherSubjectCopies` counts the included copies whose subject no anchor
+ * has: the approver is shown them separately.
+ */
+export function computeSenderWaveScope(
+  reach: IncidentReach,
+  limits: RemovalLimits,
+  wave: SenderWave,
+  rules: LiveRemovalRules
+): RemovalScope {
+  const list = anchorList(wave.anchors);
+  const reported = new Set(list.map(anchor => anchor.subjectHash));
+  const receivedFrom = new Date(wave.from).toISOString();
+  const receivedTo = new Date(wave.to).toISOString();
+  let otherSubjectCopies = 0;
+  const collected = collectScope(reach, limits, (detail, id) => {
+    if (!copyInWave(detail, id, wave) || !detail?.internetMessageId || !detail.subjectHash) {
+      return undefined;
+    }
+    return {
+      messageId: id,
+      internetMessageId: detail.internetMessageId,
+      senderAddress: wave.senderAddress,
+      subjectHash: detail.subjectHash,
+      receivedFrom,
+      receivedTo,
+    };
+  });
+  for (const mailbox of collected.mailboxes) {
+    for (const check of mailbox.verify ?? []) {
+      if (!reported.has(check.subjectHash)) {
+        otherSubjectCopies += 1;
+      }
+    }
+  }
+  return scopeFrom(reach, limits, collected, {
+    anchor: list[0],
+    anchors: list,
+    match: 'sender_wave',
+    wave: {
+      senderAddress: wave.senderAddress,
+      receivedFrom,
+      receivedTo,
+      anchorSubjects: wave.anchorSubjects,
+    },
+    otherSubjectCopies,
+    sameMessageSpreadMinutes: rules.sameMessageSpreadMinutes,
+    excluded: 0,
+  });
 }

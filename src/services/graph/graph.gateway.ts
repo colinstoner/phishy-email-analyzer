@@ -19,6 +19,7 @@
 import { PhishyConfig } from '../../config/schema';
 import { EmailMessage, ExtractedEmailData, SenderHistoryFacts } from '../../types';
 import { createLogger } from '../../utils/logger';
+import { emitBlastRadiusMetric } from '../../utils/metrics';
 import {
   BlastRadiusLookupOptions,
   BlastRadiusReport,
@@ -69,6 +70,16 @@ export interface GraphGateway {
     emailData: ExtractedEmailData,
     options: BlastRadiusLookupOptions
   ): Promise<BlastRadiusReport>;
+
+  /**
+   * For an incident linked by sender: who received anything this sender
+   * delivered in the window, whatever the subject (blast radius's
+   * sender-only mode). The key comes from Phishy's own wave records.
+   */
+  lookupSenderWave(
+    key: { senderAddress: string; receivedFrom: Date; receivedTo: Date },
+    options: BlastRadiusLookupOptions
+  ): Promise<BlastRadiusReport>;
 }
 
 /** The features as they have always run: in this function, on its own Graph clients */
@@ -79,7 +90,8 @@ export class DirectGraphGateway implements GraphGateway {
     private readonly parts: {
       originalFetchClient?: GraphClient;
       senderHistory?: Pick<SenderHistoryService, 'lookupForEmail'>;
-      blastRadius?: Pick<BlastRadiusService, 'lookup'>;
+      blastRadius?: Pick<BlastRadiusService, 'lookup'> &
+        Partial<Pick<BlastRadiusService, 'lookupByKey'>>;
     }
   ) {}
 
@@ -127,6 +139,18 @@ export class DirectGraphGateway implements GraphGateway {
       return unavailableBlastRadius('error', Date.now());
     }
     return this.parts.blastRadius.lookup(emailData, options);
+  }
+
+  async lookupSenderWave(
+    key: { senderAddress: string; receivedFrom: Date; receivedTo: Date },
+    options: BlastRadiusLookupOptions
+  ): Promise<BlastRadiusReport> {
+    if (!this.parts.blastRadius?.lookupByKey) {
+      return unavailableBlastRadius('error', Date.now());
+    }
+    const { report, metric } = await this.parts.blastRadius.lookupByKey({ ...key }, options);
+    emitBlastRadiusMetric(metric);
+    return report;
   }
 }
 

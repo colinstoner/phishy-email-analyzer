@@ -125,6 +125,31 @@ export interface RemovalAnchor {
   subjectHash: string;
   /** When the reporter's mailbox received it (ISO) */
   receivedAt: string;
+  /**
+   * The report that supplied it had a malicious fused verdict (`phishing`,
+   * `bec`, `malware_delivery`). Absent on anchors stored by an earlier
+   * version. Sender-wave eligibility counts only such anchors (or every
+   * anchor once the security team confirmed the incident).
+   */
+  malicious?: boolean;
+}
+
+/**
+ * The incident's sender wave (`campaignResponse.linkBySender`): campaigns
+ * with different subjects from one exact sender address, linked within
+ * `linkWindowHours`. Every string is hostile and shown defanged.
+ */
+export interface IncidentWave {
+  /** The sender address the campaigns share, lower case */
+  senderAddress: string;
+  /** Campaigns (subject signatures) in the wave, this incident's own included */
+  campaigns: number;
+  /** Their subjects as reported (at most 20, each at most 300 characters) */
+  subjects: string[];
+  /** Malicious reports counted across the wave, and distinct reporters */
+  reports: number;
+  reporters: number;
+  windowHours: number;
 }
 
 /** Why a deployment that removes live offers no removal for this incident (yet) */
@@ -134,13 +159,36 @@ export type LiveUnavailableReason = 'no_anchor' | 'not_malicious' | 'no_reports'
 export interface LiveRemovalBasis {
   anchor: RemovalAnchor;
   /**
-   * The rule the scope was computed under. `sender_subject`: every included
-   * copy has the anchor's sender and exact subject and arrived in the window,
-   * with its own Message-ID recorded. Absent on a scope stored by an earlier
-   * version, whose copies all had to carry the anchor's Message-ID: the
-   * executor still holds such a scope to that.
+   * Every anchor the scope was computed from (`anchor` is the first). Absent
+   * on a scope stored by an earlier version: then `anchor` is the only one.
    */
-  match?: 'sender_subject';
+  anchors?: RemovalAnchor[];
+  /**
+   * The rule the scope was computed under.
+   * - `sender_subject`: every included copy has the sender and exact
+   *   subject of one of `anchors` and arrived within the spread of that
+   *   anchor, with its own Message-ID recorded (the union of each anchor's
+   *   scope).
+   * - `sender_wave`: at least two anchors, from two different reporters'
+   *   mailboxes, with the same sender and different subjects; every
+   *   included copy has that sender and arrived within `wave`'s window, with
+   *   its own Message-ID and its OWN subject hash recorded, whatever the
+   *   subject (`campaignResponse.removal.senderWave`).
+   * Absent on a scope stored by an earlier version, whose copies all had to
+   * carry the anchor's Message-ID: the executor still holds such a scope to
+   * that.
+   */
+  match?: 'sender_subject' | 'sender_wave';
+  /** `sender_wave` only: the sender and the window every copy was held to */
+  wave?: {
+    senderAddress: string;
+    receivedFrom: string;
+    receivedTo: string;
+    /** Distinct subjects among the anchors */
+    anchorSubjects: number;
+  };
+  /** `sender_wave` only: included copies whose subject no anchor has */
+  otherSubjectCopies?: number;
   /** Separately sent messages (distinct Message-IDs) among the included copies */
   distinctMessages?: number;
   /** Every included copy arrived within this many minutes of the anchor */
@@ -334,6 +382,8 @@ export type AuditEvent =
   | 'incident_email_sent'
   | 'incident_false_positive'
   | 'incident_confirmed'
+  /** A campaign with another subject from the same sender was linked to the incident */
+  | 'campaign_linked'
   | 'action_proposed'
   | 'action_approved'
   | 'approval_rejected'
@@ -389,6 +439,15 @@ export interface IncidentSummary {
   detectedBy: string;
   /** The first confirmed anchor a report supplied (see `RemovalAnchor`); never replaced */
   removalAnchor?: RemovalAnchor;
+  /**
+   * Every confirmed anchor the incident's reports supplied (the first
+   * included), at most `MAX_INCIDENT_ANCHORS`; the store only ever adds to
+   * it. Absent on incidents stored by an earlier version: then
+   * `removalAnchor` is the only one.
+   */
+  removalAnchors?: RemovalAnchor[];
+  /** Set when reports from one sender with different subjects were linked into this incident */
+  wave?: IncidentWave;
   /**
    * Who on the security team confirmed it as phishing ("confirmed phishing"
    * reply), lower case. Counts as a malicious verdict for removal; a later

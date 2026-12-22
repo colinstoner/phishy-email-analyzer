@@ -42,7 +42,11 @@ import type { BlastRadiusReport } from '../graph/blast-radius.service';
 import { FanoutFlag, FanoutScanResult } from '../graph/fanout.scan';
 import type { FanoutScanSource } from '../graph/fanout.source';
 import type { GraphGateway } from '../graph/graph.gateway';
-import { DEFAULT_FANOUT_MIN_RECIPIENTS, subjectGroupKey } from '../graph/sender.history';
+import {
+  DEFAULT_FANOUT_MIN_RECIPIENTS,
+  POOLED_SUBJECTS_KEY,
+  subjectGroupKey,
+} from '../graph/sender.history';
 import { computeCampaignSignature } from '../intelligence/database.service';
 import type { CampaignResponseService } from '../response/campaign.response.service';
 import type { FanoutIncidentInput } from '../response/response.types';
@@ -211,11 +215,14 @@ export function fanoutIncidentInput(
   const incomplete = incompleteLine(wave.incompleteReasons);
   const reasons = [
     `The fan-out scan saw one external sender reach ${wave.waveRecipients} internal recipient(s) ` +
-      `(${flag.windowRecipients} in the scanned window, in ${flag.windowMessages} message(s)).`,
+      `(${flag.windowRecipients} in the scanned window, in ${flag.windowMessages} message(s))` +
+      (flag.pooledSubjects
+        ? `, with ${flag.pooledSubjects} different subjects: a subject per recipient, judged together.`
+        : '.'),
     ...(incomplete ? [incomplete] : []),
     `Sender history: two-way contact in the last ${facts.lookbackDays} days ` +
       `(${bounded(facts.twoWay.messages)} message(s) sent to it by ${bounded(facts.twoWay.internalSenders)} of our people), ` +
-      `usually reaching ${bounded(facts.history.recipients)} recipient(s); this subject reached ` +
+      `usually reaching ${bounded(facts.history.recipients)} recipient(s); ${flag.pooledSubjects ? 'its subjects together reached' : 'this subject reached'} ` +
       `${bounded(facts.burst.sameSubject.recipients)}, ${bounded(facts.burst.sameSubject.newRecipients)} of them new to it.`,
     `Delivery in the scanned window: ${statuses.delivered} reached a mailbox, ${statuses.quarantined} quarantined, ` +
       `${statuses.junk} sent to Junk Email, ${statuses.failed} failed.`,
@@ -532,7 +539,10 @@ async function alertOnFlag(
   );
   const claim: AlertClaim = await store.claimAlert(
     {
-      waveKey: fanoutWaveKey(flag.senderAddress, subjectGroupKey(flag.subject)),
+      waveKey: fanoutWaveKey(
+        flag.senderAddress,
+        flag.pooledSubjects ? POOLED_SUBJECTS_KEY : subjectGroupKey(flag.subject)
+      ),
       senderAddress: flag.senderAddress,
       subject: flag.subject,
       firstSeen: new Date(flag.firstSeen),

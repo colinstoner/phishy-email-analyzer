@@ -275,6 +275,14 @@ export interface SenderHistoryInput {
   focusSubjectKey?: string;
 }
 
+/**
+ * The `focusSubjectKey` that judges fan-out on every subject of the burst
+ * together: the fan-out scan's sender pass, for a wave that gives each
+ * recipient its own subject. Not a subject any email can have (it holds a
+ * NUL, which `subjectGroupKey` output never does).
+ */
+export const POOLED_SUBJECTS_KEY = '\u0000all-subjects';
+
 interface PeriodTally {
   messages: Set<string>;
   recipients: Set<string>;
@@ -452,9 +460,16 @@ export function computeSenderHistoryFacts(input: SenderHistoryInput): SenderHist
   const subjectGroup = largestSubjectGroup(
     input.focusSubjectKey === undefined
       ? inbound.burst.recipientsBySubject
-      : new Map(
-          [...inbound.burst.recipientsBySubject].filter(([key]) => key === input.focusSubjectKey)
-        ),
+      : input.focusSubjectKey === POOLED_SUBJECTS_KEY
+        ? new Map([
+            [
+              POOLED_SUBJECTS_KEY,
+              new Set([...inbound.burst.recipientsBySubject.values()].flatMap(set => [...set])),
+            ],
+          ])
+        : new Map(
+            [...inbound.burst.recipientsBySubject].filter(([key]) => key === input.focusSubjectKey)
+          ),
     inbound.history.recipients
   );
 
@@ -595,6 +610,8 @@ export interface SenderLookupInput {
    * key) rather than on the widest subject in the burst
    */
   focusSubject?: string;
+  /** Judge fan-out on every subject of the burst together (the scan's sender pass) */
+  poolSubjects?: boolean;
 }
 
 /** One lookup's facts, if any, and the metric line that describes it (not yet emitted) */
@@ -683,8 +700,11 @@ export class SenderHistoryService {
     if (!address || !this.isExternal(address)) {
       return finish('skipped');
     }
-    const focusSubjectKey =
-      input.focusSubject === undefined ? undefined : subjectGroupKey(input.focusSubject);
+    const focusSubjectKey = input.poolSubjects
+      ? POOLED_SUBJECTS_KEY
+      : input.focusSubject === undefined
+        ? undefined
+        : subjectGroupKey(input.focusSubject);
     const key = createHash('sha256')
       .update(focusSubjectKey === undefined ? address : `${address}\n${focusSubjectKey}`)
       .digest('hex');

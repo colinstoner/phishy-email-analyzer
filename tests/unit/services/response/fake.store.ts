@@ -11,6 +11,8 @@ import {
   IncidentPatch,
   NewAction,
   NewIncident,
+  WaveMember,
+  WaveSighting,
 } from '../../../../src/services/response/response.store';
 import type {
   ActionResult,
@@ -28,6 +30,10 @@ export class FakeResponseStore {
   /** Analysis ID → campaign signature (email_analyses.campaign_signature) */
   analyses = new Map<string, string>();
   unavailable = false;
+  /** campaign_wave_members (migration 007) */
+  waveMembers: WaveMember[] = [];
+  /** Migration 007 missing: wave methods answer as if there were no wave */
+  waveUnavailable = false;
 
   constructor(private readonly clock: () => Date) {}
 
@@ -85,7 +91,22 @@ export class FakeResponseStore {
     if (row) {
       const stored = row.summary.removalAnchor;
       const confirmed = row.summary.teamConfirmedBy;
+      const anchors = row.summary.removalAnchors ?? [];
       Object.assign(row, structuredClone(patch));
+      // As the real store's UPDATE: the anchor list only grows, one per copy
+      if (patch.summary) {
+        const merged = [...anchors];
+        for (const anchor of patch.summary.removalAnchors ?? []) {
+          if (
+            !merged.some(a => a.mailboxId === anchor.mailboxId && a.messageId === anchor.messageId)
+          ) {
+            merged.push(structuredClone(anchor));
+          }
+        }
+        if (merged.length > 0) {
+          row.summary.removalAnchors = merged;
+        }
+      }
       // As the real store's UPDATE: a stored anchor and confirmation are write-once
       if (patch.summary && stored) {
         row.summary.removalAnchor = structuredClone(stored);
@@ -94,6 +115,111 @@ export class FakeResponseStore {
         row.summary.teamConfirmedBy = confirmed;
       }
     }
+  }
+
+  async recordWaveSighting(sighting: WaveSighting): Promise<boolean> {
+    if (this.waveUnavailable) {
+      return false;
+    }
+    const now = this.clock();
+    const row = this.waveMembers.find(
+      m =>
+        m.campaignSignature === sighting.campaignSignature &&
+        m.senderAddress === sighting.senderAddress
+    );
+    if (row) {
+      row.reportCount = Math.max(row.reportCount, sighting.reportCount);
+      row.reporters = [...new Set([...row.reporters, ...sighting.reporters])].sort();
+      row.subject ??= sighting.subject;
+      const anchor = sighting.anchor;
+      if (
+        anchor &&
+        row.anchors.length < 25 &&
+        !row.anchors.some(a => JSON.stringify(a) === JSON.stringify(anchor))
+      ) {
+        row.anchors.push(structuredClone(anchor));
+      }
+      row.lastReportAt = now;
+    } else {
+      this.waveMembers.push({
+        campaignSignature: sighting.campaignSignature,
+        senderAddress: sighting.senderAddress,
+        subject: sighting.subject,
+        reportCount: sighting.reportCount,
+        reporters: [...sighting.reporters],
+        anchors: sighting.anchor ? [structuredClone(sighting.anchor)] : [],
+        firstReportAt: now,
+        lastReportAt: now,
+      });
+    }
+    return true;
+  }
+
+  async getIncidentByWaveMember(signature: string): Promise<CampaignIncident | undefined> {
+    if (this.waveUnavailable) {
+      return undefined;
+    }
+    const member = this.waveMembers.find(m => m.campaignSignature === signature && m.incidentId);
+    return member?.incidentId ? this.getIncident(member.incidentId) : undefined;
+  }
+
+  async findOpenWaveIncident(
+    senderAddress: string,
+    since: Date
+  ): Promise<CampaignIncident | undefined> {
+    if (this.waveUnavailable) {
+      return undefined;
+    }
+    const members = this.waveMembers
+      .filter(m => m.senderAddress === senderAddress && m.incidentId && m.lastReportAt > since)
+      .sort((a, b) => b.lastReportAt.getTime() - a.lastReportAt.getTime());
+    for (const member of members) {
+      const incident = this.incidents.find(i => i.id === member.incidentId);
+      if (incident?.status === 'open') {
+        return structuredClone(incident);
+      }
+    }
+    return undefined;
+  }
+
+  async unlinkedWave(senderAddress: string, since: Date): Promise<WaveMember[]> {
+    if (this.waveUnavailable) {
+      return [];
+    }
+    return structuredClone(
+      this.waveMembers.filter(
+        m => m.senderAddress === senderAddress && !m.incidentId && m.lastReportAt > since
+      )
+    );
+  }
+
+  async linkWaveMembers(
+    incidentId: string,
+    senderAddress: string,
+    signatures: string[]
+  ): Promise<number> {
+    if (this.waveUnavailable) {
+      return 0;
+    }
+    let linked = 0;
+    for (const member of this.waveMembers) {
+      if (
+        member.senderAddress === senderAddress &&
+        signatures.includes(member.campaignSignature) &&
+        !member.incidentId
+      ) {
+        member.incidentId = incidentId;
+        linked++;
+      }
+    }
+    return linked;
+  }
+
+  async waveOf(incidentId: string): Promise<WaveMember[]> {
+    if (this.waveUnavailable) {
+      return [];
+    }
+    return structuredClone(this.waveMembers.filter(m => m.incidentId === incidentId));
   }
 
   async getIncidentForAnalysis(analysisId: string): Promise<CampaignIncident | undefined> {

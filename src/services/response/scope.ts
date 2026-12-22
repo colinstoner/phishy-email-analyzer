@@ -107,7 +107,8 @@ export function mergeReach(
     byAddress.set(recipient.address.toLowerCase(), recipient);
   }
   for (const recipient of report.recipients ?? []) {
-    byAddress.set(recipient.address.toLowerCase(), recipient);
+    const key = recipient.address.toLowerCase();
+    byAddress.set(key, withEarlierCopies(recipient, byAddress.get(key)));
   }
   const recipients = [...byAddress.values()].slice(0, MAX_INCIDENT_RECIPIENTS);
   const listed = report.recipients?.length ?? 0;
@@ -134,6 +135,49 @@ export function mergeReach(
           },
         }
       : {}),
+  };
+}
+
+/** Most copies one recipient's merged row keeps */
+export const MAX_COPIES_PER_RECIPIENT = 10;
+
+/**
+ * The newer lookup's row for a recipient, keeping the copies only the older
+ * row listed (same mailbox), after the newer row's own: one incident's
+ * lookups can be keyed differently (one subject, or the sender's whole
+ * window), and a copy one of them found must not disappear because the
+ * next did not look for it. Each copy keeps its own details, in step.
+ */
+function withEarlierCopies(
+  newer: BlastRadiusRecipient,
+  older: BlastRadiusRecipient | undefined
+): BlastRadiusRecipient {
+  if (
+    !older?.messageIds?.length ||
+    newer.mailbox !== 'found' ||
+    !newer.mailboxId ||
+    older.mailboxId !== newer.mailboxId
+  ) {
+    return newer;
+  }
+  const ids = [...(newer.messageIds ?? [])];
+  const details = [...(newer.copyDetails ?? [])];
+  const aligned =
+    details.length === ids.length && (older.copyDetails?.length ?? 0) === older.messageIds.length;
+  older.messageIds.forEach((id, index) => {
+    if (ids.includes(id) || ids.length >= MAX_COPIES_PER_RECIPIENT) {
+      return;
+    }
+    ids.push(id);
+    if (aligned && older.copyDetails) {
+      details.push(older.copyDetails[index]);
+    }
+  });
+  return {
+    ...newer,
+    messageIds: ids,
+    ...(aligned ? { copyDetails: details } : {}),
+    ...(ids.length > 1 ? { copies: Math.max(newer.copies ?? 1, ids.length) } : {}),
   };
 }
 

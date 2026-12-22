@@ -56,10 +56,13 @@
     "maxRemovalMessages": 1000,
     "removal": {
       "mode": "off",
-      "sameMessageSpreadMinutes": 60
+      "sameMessageSpreadMinutes": 60,
+      "senderWave": false
     },
     "updateIntervalMinutes": 30,
     "reachThreshold": 5,
+    "linkBySender": false,
+    "linkWindowHours": 4,
     "alreadyClickedInstructions": "If you clicked a link in it, opened an attachment, or entered your password, contact your IT or security team straight away and change your password. You will not be in trouble: reporting it quickly is what limits the damage.",
     "timeZone": "UTC"
   },
@@ -105,6 +108,7 @@
     "fanoutScan": {
       "enabled": false,
       "overlapMinutes": 10,
+      "minSubjects": 0,
       "maxWindowMinutes": 60,
       "maxPages": 4,
       "maxCandidates": 3,

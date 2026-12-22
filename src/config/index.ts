@@ -85,6 +85,8 @@ export const ENV_MAPPINGS: Readonly<Record<string, string>> = {
   PHISHY_CAMPAIGN_RESPONSE_MAX_REMOVAL_MESSAGES: 'campaignResponse.maxRemovalMessages',
   PHISHY_CAMPAIGN_RESPONSE_UPDATE_INTERVAL_MINUTES: 'campaignResponse.updateIntervalMinutes',
   PHISHY_CAMPAIGN_RESPONSE_REACH_THRESHOLD: 'campaignResponse.reachThreshold',
+  PHISHY_CAMPAIGN_RESPONSE_LINK_BY_SENDER: 'campaignResponse.linkBySender',
+  PHISHY_CAMPAIGN_RESPONSE_LINK_WINDOW_HOURS: 'campaignResponse.linkWindowHours',
   PHISHY_CAMPAIGN_RESPONSE_CLICKED_INSTRUCTIONS: 'campaignResponse.alreadyClickedInstructions',
   PHISHY_CAMPAIGN_RESPONSE_TIME_ZONE: 'campaignResponse.timeZone',
   // Mailbox removal: off (default) or live through the Graph write broker
@@ -92,6 +94,7 @@ export const ENV_MAPPINGS: Readonly<Record<string, string>> = {
   PHISHY_GRAPH_WRITE_BROKER_FUNCTION: 'campaignResponse.removal.writeBrokerFunctionName',
   PHISHY_CAMPAIGN_RESPONSE_REMOVAL_SAME_MESSAGE_SPREAD_MINUTES:
     'campaignResponse.removal.sameMessageSpreadMinutes',
+  PHISHY_CAMPAIGN_RESPONSE_REMOVAL_SENDER_WAVE: 'campaignResponse.removal.senderWave',
 
   // Campaign verdict cache
   PHISHY_CAMPAIGN_CACHE_ENABLED: 'campaignCache.enabled',
@@ -143,6 +146,7 @@ export const ENV_MAPPINGS: Readonly<Record<string, string>> = {
   // Graph: scheduled fan-out scan (message trace, no model)
   PHISHY_GRAPH_FANOUT_SCAN_ENABLED: 'graph.fanoutScan.enabled',
   PHISHY_GRAPH_FANOUT_SCAN_OVERLAP_MINUTES: 'graph.fanoutScan.overlapMinutes',
+  PHISHY_GRAPH_FANOUT_SCAN_MIN_SUBJECTS: 'graph.fanoutScan.minSubjects',
   PHISHY_GRAPH_FANOUT_SCAN_MAX_WINDOW_MINUTES: 'graph.fanoutScan.maxWindowMinutes',
   PHISHY_GRAPH_FANOUT_SCAN_MAX_PAGES: 'graph.fanoutScan.maxPages',
   PHISHY_GRAPH_FANOUT_SCAN_MAX_CANDIDATES: 'graph.fanoutScan.maxCandidates',

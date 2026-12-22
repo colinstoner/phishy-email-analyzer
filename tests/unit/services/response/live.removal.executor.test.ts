@@ -626,7 +626,7 @@ describe('LiveRemovalExecutor', () => {
     expect(text).toContain('2 message(s) moved to Deleted Items in 2 mailbox(es)');
     // The new copy in mailbox 1 and person4's are the same email, not approved
     expect(text).toContain(
-      "2 further copy(ies) matching the reported email's sender, subject and time were found that the approved scope does not name"
+      '2 further copy(ies) matching the approved rule (sender, subject and time) were found that the approved scope does not name'
     );
   });
 

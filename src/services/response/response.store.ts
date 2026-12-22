@@ -24,6 +24,7 @@ import {
   IncidentStatus,
   IncidentSummary,
   IncidentTrigger,
+  RemovalAnchor,
   ResponseAction,
   ResponseActionStatus,
   ResponseActionType,
@@ -33,6 +34,37 @@ import { emptyReach } from './scope';
 const logger = createLogger('campaign-response-store');
 
 export const RESPONSE_MIGRATION = '006_campaign_response.sql';
+export const WAVE_MIGRATION = '007_sender_waves.sql';
+
+/** Most anchors one incident keeps */
+export const MAX_INCIDENT_ANCHORS = 25;
+
+/** One campaign of a sender wave (migration 007). Hostile strings, compared as data. */
+export interface WaveMember {
+  campaignSignature: string;
+  senderAddress: string;
+  incidentId?: string;
+  subject?: string;
+  reportCount: number;
+  reporters: string[];
+  /** Confirmed reported copies of this campaign's reports */
+  anchors: RemovalAnchor[];
+  firstReportAt: Date;
+  lastReportAt: Date;
+}
+
+export interface WaveSighting {
+  campaignSignature: string;
+  /** Lower case */
+  senderAddress: string;
+  subject?: string;
+  /** The campaign's report count as the tracker has it */
+  reportCount: number;
+  /** The campaign's reporters, lower case */
+  reporters: string[];
+  /** This report's confirmed reported copy, when it has one */
+  anchor?: RemovalAnchor;
+}
 
 /** Anything that runs one parameterized statement */
 export interface Queryable {
@@ -49,6 +81,7 @@ export class ResponseStoreUnavailableError extends Error {
 }
 
 let warnedMissing = false;
+let warnedWaveMissing = false;
 
 function asDate(value: unknown): Date | undefined {
   if (value instanceof Date) {
@@ -96,6 +129,20 @@ function mapIncident(row: Record<string, unknown>): CampaignIncident {
     notifiedReportCount: Number(row.notified_report_count ?? 0),
     notifiedRecipientCount: Number(row.notified_recipient_count ?? 0),
     createdAt: asDate(row.created_at) ?? new Date(0),
+  };
+}
+
+function mapMember(row: Record<string, unknown>): WaveMember {
+  return {
+    campaignSignature: row.campaign_signature as string,
+    senderAddress: row.sender_address as string,
+    incidentId: (row.incident_id as string | null) ?? undefined,
+    subject: (row.subject as string | null) ?? undefined,
+    reportCount: Number(row.report_count ?? 0),
+    reporters: Array.isArray(row.reporters) ? (row.reporters as string[]) : [],
+    anchors: asJson<RemovalAnchor[]>(row.anchors, []).slice(0, MAX_INCIDENT_ANCHORS),
+    firstReportAt: asDate(row.first_report_at) ?? new Date(0),
+    lastReportAt: asDate(row.last_report_at) ?? new Date(0),
   };
 }
 
@@ -254,8 +301,10 @@ export class ResponseStore {
         // incident before it was written cannot replace or drop it), and the
         // incoming one is kept only when none is stored. One statement, so a
         // concurrent update re-evaluates it on the new row
+        // The list of anchors only grows: the stored ones and the incoming
+        // ones, one per reported copy (mailbox and Graph ID)
         sets.push(
-          `summary = $${params.length}::jsonb || jsonb_strip_nulls(jsonb_build_object('removalAnchor', summary->'removalAnchor', 'teamConfirmedBy', summary->'teamConfirmedBy'))`
+          `summary = $${params.length}::jsonb || jsonb_strip_nulls(jsonb_build_object('removalAnchor', summary->'removalAnchor', 'teamConfirmedBy', summary->'teamConfirmedBy', 'removalAnchors', (SELECT jsonb_agg(anchor) FROM (SELECT DISTINCT ON (anchor->>'mailboxId', anchor->>'messageId') anchor FROM jsonb_array_elements(COALESCE(summary->'removalAnchors', '[]'::jsonb) || COALESCE($${params.length}::jsonb->'removalAnchors', '[]'::jsonb)) AS anchor ORDER BY anchor->>'mailboxId', anchor->>'messageId', anchor->>'receivedAt') AS anchors)))`
         );
         continue;
       }
@@ -269,6 +318,142 @@ export class ResponseStore {
       `UPDATE campaign_incidents SET ${sets.join(', ')}, updated_at = NOW() WHERE id = $${params.length}`,
       params
     );
+  }
+
+  // -------------------------------------------------------------------------
+  // Sender waves (migration 007). Each method degrades on its own: without
+  // the table it logs one line and answers as if there were no wave, so
+  // campaign response runs exactly as with linkBySender off.
+  // -------------------------------------------------------------------------
+
+  private async runWave(
+    text: string,
+    params: unknown[]
+  ): Promise<Record<string, unknown>[] | undefined> {
+    try {
+      return (await this.db.query(text, params)).rows;
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (code === '42P01' || code === '42703') {
+        if (!warnedWaveMissing) {
+          warnedWaveMissing = true;
+          logger.warn(
+            `Sender-wave table is missing — apply migrations/${WAVE_MIGRATION}. Reports are not linked by sender until then.`
+          );
+        }
+        return undefined;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Record a malicious report's campaign under its sender address: the
+   * report count only rises, reporters accumulate, the first subject stays.
+   * False when the table is missing.
+   */
+  async recordWaveSighting(sighting: WaveSighting): Promise<boolean> {
+    const rows = await this.runWave(
+      `INSERT INTO campaign_wave_members
+         (campaign_signature, sender_address, subject, report_count, reporters, anchors)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+       ON CONFLICT (campaign_signature, sender_address) DO UPDATE SET
+         report_count = GREATEST(campaign_wave_members.report_count, EXCLUDED.report_count),
+         reporters = ARRAY(SELECT DISTINCT r FROM unnest(campaign_wave_members.reporters || EXCLUDED.reporters) AS r ORDER BY r),
+         subject = COALESCE(campaign_wave_members.subject, EXCLUDED.subject),
+         anchors = CASE
+           WHEN jsonb_array_length(campaign_wave_members.anchors) >= ${MAX_INCIDENT_ANCHORS}
+             OR campaign_wave_members.anchors @> EXCLUDED.anchors
+             THEN campaign_wave_members.anchors
+           ELSE campaign_wave_members.anchors || EXCLUDED.anchors
+         END,
+         last_report_at = NOW()
+       RETURNING campaign_signature`,
+      [
+        sighting.campaignSignature,
+        sighting.senderAddress,
+        sighting.subject?.slice(0, 300) ?? null,
+        sighting.reportCount,
+        sighting.reporters.slice(0, 200),
+        JSON.stringify(sighting.anchor ? [sighting.anchor] : []),
+      ]
+    );
+    return rows !== undefined;
+  }
+
+  /** The incident a campaign was linked to as part of a wave, if any */
+  async getIncidentByWaveMember(signature: string): Promise<CampaignIncident | undefined> {
+    const rows = await this.runWave(
+      `SELECT ci.* FROM campaign_wave_members m
+         JOIN campaign_incidents ci ON ci.id = m.incident_id
+        WHERE m.campaign_signature = $1
+        ORDER BY m.linked_at DESC NULLS LAST
+        LIMIT 1`,
+      [signature]
+    );
+    return rows?.[0] ? mapIncident(rows[0]) : undefined;
+  }
+
+  /**
+   * The open incident a campaign of this sender, reported since `since`, is
+   * linked to: the most recently reported one when there are several.
+   */
+  async findOpenWaveIncident(
+    senderAddress: string,
+    since: Date
+  ): Promise<CampaignIncident | undefined> {
+    const rows = await this.runWave(
+      `SELECT ci.* FROM campaign_wave_members m
+         JOIN campaign_incidents ci ON ci.id = m.incident_id
+        WHERE m.sender_address = $1 AND ci.status = 'open' AND m.last_report_at > $2
+        ORDER BY m.last_report_at DESC
+        LIMIT 1`,
+      [senderAddress, since]
+    );
+    return rows?.[0] ? mapIncident(rows[0]) : undefined;
+  }
+
+  /** This sender's campaigns reported since `since` that no incident has yet */
+  async unlinkedWave(senderAddress: string, since: Date): Promise<WaveMember[]> {
+    const rows = await this.runWave(
+      `SELECT * FROM campaign_wave_members
+        WHERE sender_address = $1 AND incident_id IS NULL AND last_report_at > $2
+        ORDER BY first_report_at
+        LIMIT 100`,
+      [senderAddress, since]
+    );
+    return (rows ?? []).map(mapMember);
+  }
+
+  /**
+   * Link these campaigns of the sender to the incident. A campaign already
+   * linked to an incident is left where it is. Returns how many were linked.
+   */
+  async linkWaveMembers(
+    incidentId: string,
+    senderAddress: string,
+    signatures: string[]
+  ): Promise<number> {
+    if (signatures.length === 0) {
+      return 0;
+    }
+    const rows = await this.runWave(
+      `UPDATE campaign_wave_members
+          SET incident_id = $1, linked_at = NOW()
+        WHERE sender_address = $2 AND campaign_signature = ANY($3) AND incident_id IS NULL
+        RETURNING campaign_signature`,
+      [incidentId, senderAddress, signatures]
+    );
+    return rows?.length ?? 0;
+  }
+
+  /** Every campaign linked to the incident, first reported first */
+  async waveOf(incidentId: string): Promise<WaveMember[]> {
+    const rows = await this.runWave(
+      `SELECT * FROM campaign_wave_members WHERE incident_id = $1 ORDER BY first_report_at LIMIT 100`,
+      [incidentId]
+    );
+    return (rows ?? []).map(mapMember);
   }
 
   /** Find the incident for the campaign an analysis belongs to (needs migration 003) */
@@ -425,4 +610,5 @@ export class ResponseStore {
 /** Test hook: forget that the missing-table warning was logged */
 export function resetResponseStoreWarning(): void {
   warnedMissing = false;
+  warnedWaveMissing = false;
 }
