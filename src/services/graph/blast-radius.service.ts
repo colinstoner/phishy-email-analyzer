@@ -1149,9 +1149,18 @@ export class BlastRadiusService {
   private cacheKey(key: BlastRadiusKey): string {
     // The window is left out when it merely tracks "now", so repeat reports
     // of one message share an entry
+    // A sender-only lookup (a sender wave: an explicit window chosen by the
+    // caller) is cached for exactly that window
     const identity = key.internetMessageId
       ? ['id', key.internetMessageId]
-      : ['sender', key.senderAddress, key.subject, key.receivedFrom.toISOString().slice(0, 10)];
+      : key.subject === undefined
+        ? [
+            'sender-window',
+            key.senderAddress,
+            key.receivedFrom.toISOString(),
+            key.receivedTo.toISOString(),
+          ]
+        : ['sender', key.senderAddress, key.subject, key.receivedFrom.toISOString().slice(0, 10)];
     return createHash('sha256').update(JSON.stringify(identity)).digest('hex');
   }
 

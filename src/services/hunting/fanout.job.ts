@@ -29,7 +29,7 @@
  * - Never throws; emits one `FanoutScans` metric line per invocation.
  */
 
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { PhishyConfig } from '../../config/schema';
 import { EmailSendResult, ExtractedEmailData } from '../../types';
 import { createLogger } from '../../utils/logger';
@@ -117,7 +117,8 @@ export interface FanoutJobDeps {
     ): Promise<EmailSendResult>;
   };
   /** For the blast-radius section, when that feature is on */
-  graph?: Pick<GraphGateway, 'blastRadius' | 'lookupBlastRadius'>;
+  graph?: Pick<GraphGateway, 'blastRadius' | 'lookupBlastRadius'> &
+    Partial<Pick<GraphGateway, 'lookupSenderWave'>>;
   /**
    * Campaign response, when it is enabled: a flagged wave opens (or
    * updates) an incident, whose email replaces the alert
@@ -166,6 +167,21 @@ export function blastRadiusEmailFor(flag: FanoutFlag, firstSeen: string): Extrac
  * are mail-flow data, used here only as a grouping key and compared to
  * operator configuration.
  */
+/** Margin either side of a pooled wave's first and last row for its sender-only lookup */
+const POOLED_LOOKUP_MARGIN_MS = 10 * 60_000;
+
+/**
+ * The incident key of a pooled (sender-pass) wave: the sender alone, in a
+ * namespace no subject signature shares (`computeCampaignSignature` hashes
+ * a domain and a subject; this hashes a fixed prefix and the address)
+ */
+export function senderWaveSignature(senderAddress: string): string {
+  return createHash('sha256')
+    .update(`sender-wave\n${senderAddress.trim().toLowerCase()}`)
+    .digest('hex')
+    .substring(0, 16);
+}
+
 export function likelyReporterDomain(flag: FanoutFlag, safeDomains: string[]): string {
   const configured = safeDomains.map(domain => domain.toLowerCase());
   const counts = new Map<string, number>();
@@ -237,10 +253,15 @@ export function fanoutIncidentInput(
           `The fan-out scan saw it reach ${wave.waveRecipients} internal recipient(s) in mail-flow records.`,
         ];
   return {
-    campaignSignature: computeCampaignSignature(
-      likelyReporterDomain(flag, deps.config.email.safeDomains),
-      flag.subject
-    ),
+    // A pooled wave (the sender pass) is one sender, whatever the subjects:
+    // its incident is keyed by the sender alone, so a later scan whose
+    // earliest subject differs updates the same incident
+    campaignSignature: flag.pooledSubjects
+      ? senderWaveSignature(flag.senderAddress)
+      : computeCampaignSignature(
+          likelyReporterDomain(flag, deps.config.email.safeDomains),
+          flag.subject
+        ),
     subject: flag.subject,
     senderAddress: flag.senderAddress,
     firstDeliveryAt: wave.waveFirstSeen,
@@ -566,9 +587,21 @@ async function alertOnFlag(
   const waveFirstSeen = claim.kind === 'growth' ? claim.firstSeen.toISOString() : flag.firstSeen;
   let blastRadius: BlastRadiusReport | undefined;
   if (deps.graph?.blastRadius) {
-    blastRadius = await deps.graph.lookupBlastRadius(blastRadiusEmailFor(flag, waveFirstSeen), {
-      remainingMs: context.remaining(),
-    });
+    // A pooled wave has a subject per recipient: look up everything the
+    // sender delivered in the wave's window, not one subject
+    blastRadius =
+      flag.pooledSubjects && deps.graph.lookupSenderWave
+        ? await deps.graph.lookupSenderWave(
+            {
+              senderAddress: flag.senderAddress,
+              receivedFrom: new Date(Date.parse(waveFirstSeen) - POOLED_LOOKUP_MARGIN_MS),
+              receivedTo: new Date(Date.parse(flag.lastSeen) + POOLED_LOOKUP_MARGIN_MS),
+            },
+            { remainingMs: context.remaining() }
+          )
+        : await deps.graph.lookupBlastRadius(blastRadiusEmailFor(flag, waveFirstSeen), {
+            remainingMs: context.remaining(),
+          });
     context.summary.traceRequests += BLAST_RADIUS_TRACE_REQUEST_ESTIMATE;
   }
 

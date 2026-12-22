@@ -52,6 +52,7 @@
  *   campaign response.
  */
 
+import { randomUUID } from 'crypto';
 import { createLogger } from '../../utils/logger';
 import { emitCampaignResponseMetric } from '../../utils/metrics';
 import type { CampaignResponseConfig } from '../../config/schema';
@@ -161,6 +162,8 @@ export interface CampaignResponseDeps {
   ) => Promise<BlastRadiusReport>;
   now?: () => Date;
   newReference?: () => string;
+  /** Waits between looks for another invocation's wave incident (tests replace it) */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export interface CampaignReportInput {
@@ -171,6 +174,8 @@ export interface CampaignReportInput {
   emailData: Pick<ExtractedEmailData, 'subject' | 'forwardedHeaders'> &
     Partial<Pick<ExtractedEmailData, 'retrievedOriginal' | 'userReport' | 'headers'>>;
   analysisId?: string;
+  /** Who made this report (`originalForwarder`), when known */
+  reporter?: string;
   /** This report's blast-radius lookup, when one ran */
   blastRadius?: BlastRadiusReport;
   blastRadiusEnabled: boolean;
@@ -229,6 +234,10 @@ export const WAVE_MIN_REPORTERS = 2;
 
 /** `campaignResponse.linkWindowHours` when not set: the campaign alert's own window */
 export const DEFAULT_LINK_WINDOW_HOURS = 4;
+
+/** How long a report that lost a wave claim waits for the winner's incident: attempts × ms */
+const WAVE_CLAIM_WAIT_ATTEMPTS = 6;
+const WAVE_CLAIM_WAIT_MS = 500;
 
 /** Widest window the sender-wave lookup reads */
 const MAX_WAVE_LOOKUP_MS = 24 * 3_600_000;
@@ -461,6 +470,7 @@ export class CampaignResponseService {
   private readonly store: ResponseStore;
   private readonly now: () => Date;
   private readonly newReference: () => string;
+  private readonly sleep: (ms: number) => Promise<void>;
   private readonly warningExecutor: SesWarningExecutor;
   /** Undefined when this deployment does not remove: then no removal is ever proposed */
   private readonly removalExecutor: RemovalExecutor | undefined;
@@ -469,6 +479,9 @@ export class CampaignResponseService {
     this.store = deps.store;
     this.now = deps.now ?? ((): Date => new Date());
     this.newReference = deps.newReference ?? ((): string => generateReference());
+    this.sleep =
+      deps.sleep ??
+      ((ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms)));
     this.warningExecutor = new SesWarningExecutor(deps.mailer);
     // Only when the operator chose `live` and named a write broker
     this.removalExecutor = deps.removalExecutor ?? createRemovalExecutor(deps.config.removal);
@@ -571,13 +584,20 @@ export class CampaignResponseService {
         if (sender) {
           await this.store.linkWaveMembers(existing.id, sender, [signature]);
         }
-        return await this.update(existing, input, sender);
+        return await this.update(existing, input, sender ?? existing.summary.wave?.senderAddress);
+      }
+      if (this.config.linkBySender) {
+        // A campaign already linked to a wave updates that incident, whatever
+        // this report's own verdict or sender (it is not counted toward the
+        // wave unless it qualified above)
+        const member = await this.store.getIncidentByWaveMember(signature);
+        if (member) {
+          return await this.update(member, input, member.summary.wave?.senderAddress ?? sender);
+        }
       }
       if (sender) {
         // Another subject from a sender whose wave already has an incident
-        const linked =
-          (await this.store.getIncidentByWaveMember(signature)) ??
-          (await this.store.findOpenWaveIncident(sender, this.linkSince()));
+        const linked = await this.store.findOpenWaveIncident(sender, this.linkSince());
         if (linked) {
           const added = await this.store.linkWaveMembers(linked.id, sender, [signature]);
           if (added > 0) {
@@ -599,10 +619,7 @@ export class CampaignResponseService {
       if (reach) {
         return await this.open(input, reach, sender);
       }
-      if (sender && (await this.waveCrossesThreshold(sender))) {
-        return await this.open(input, undefined, sender, true);
-      }
-      return 'below_threshold';
+      return sender ? await this.openWave(input, sender) : 'below_threshold';
     } catch (error) {
       if (error instanceof ResponseStoreUnavailableError) {
         // Migration 006 missing: exactly the campaign alert without campaign response
@@ -691,20 +708,29 @@ export class CampaignResponseService {
       return undefined;
     }
     const anchor = this.reportAnchor(input);
+    const reporter = this.reporterOf(input);
+    // One report counted, by its own reporter, in the link window: never
+    // the campaign's lifetime totals (a campaign is a subject, not a sender)
     const recorded = await this.store.recordWaveSighting({
       campaignSignature: input.match.signature,
       senderAddress: sender,
       subject: this.reportedSubject(input) || undefined,
-      reportCount: input.match.detectionCount,
-      reporters: (input.campaign.uniqueRecipients ?? []).map(a => a.trim().toLowerCase()),
+      reports: 1,
+      ...(reporter ? { reporter } : {}),
       ...(anchor ? { anchor } : {}),
+      windowStart: this.linkSince(),
     });
     return recorded ? sender : undefined;
   }
 
-  /** The sender's campaigns in the window, together, reach the campaign alert's threshold */
-  private async waveCrossesThreshold(sender: string): Promise<boolean> {
-    const members = await this.store.unlinkedWave(sender, this.linkSince());
+  /** The address that made this report, lower case */
+  private reporterOf(input: CampaignReportInput): string | undefined {
+    const address = (input.reporter ?? input.blastRadius?.reporterAddress)?.trim().toLowerCase();
+    return address && ADDRESS.test(address) ? address.slice(0, 320) : undefined;
+  }
+
+  /** The sender's campaigns, together, reach the campaign alert's threshold */
+  private waveQualifies(members: WaveMember[]): boolean {
     const campaigns = new Set(members.map(member => member.campaignSignature)).size;
     const totals = waveTotals(members);
     return (
@@ -712,6 +738,44 @@ export class CampaignResponseService {
       totals.reports >= WAVE_MIN_REPORTS &&
       totals.reporters.length >= WAVE_MIN_REPORTERS
     );
+  }
+
+  /**
+   * Open one incident for the sender's wave when its campaigns together
+   * cross the threshold. The campaigns are claimed first (one conditional
+   * UPDATE), so two reports of the wave arriving at once open one incident:
+   * the one that does not get this campaign's row waits briefly for the
+   * other's incident and updates it.
+   */
+  private async openWave(
+    input: CampaignReportInput,
+    sender: string
+  ): Promise<CampaignResponseOutcome> {
+    const token = randomUUID();
+    const claimed = await this.store.claimWave(sender, this.linkSince(), token);
+    if (this.waveQualifies(claimed)) {
+      return this.open(input, undefined, sender, true, { token, members: claimed });
+    }
+    await this.store.releaseWaveClaim(token);
+    if (!claimed.some(member => member.campaignSignature === input.match.signature)) {
+      const joined = await this.awaitWaveIncident(input.match.signature);
+      if (joined) {
+        return this.update(joined, input, sender);
+      }
+    }
+    return 'below_threshold';
+  }
+
+  /** The incident another invocation is opening with this campaign in it, once it is linked */
+  private async awaitWaveIncident(signature: string): Promise<CampaignIncident | undefined> {
+    for (let attempt = 0; attempt < WAVE_CLAIM_WAIT_ATTEMPTS; attempt++) {
+      await this.sleep(WAVE_CLAIM_WAIT_MS);
+      const incident = await this.store.getIncidentByWaveMember(signature);
+      if (incident) {
+        return incident;
+      }
+    }
+    return undefined;
   }
 
   /** What the incident email says about a wave of two or more campaigns */
@@ -836,7 +900,9 @@ export class CampaignResponseService {
   private summaryFrom(
     input: CampaignReportInput,
     previous?: IncidentSummary,
-    wave?: { wave: IncidentWave; reporters: string[]; anchors?: RemovalAnchor[] }
+    wave?: { wave: IncidentWave; reporters: string[]; anchors?: RemovalAnchor[] },
+    /** This report's own reporters, when not its campaign's (a linked campaign, a wave) */
+    reportersOverride?: string[]
   ): IncidentSummary {
     const forwarded = input.emailData.forwardedHeaders ?? {};
     const sender = senderParts(forwarded['Original-From']);
@@ -861,7 +927,7 @@ export class CampaignResponseService {
     const reporters = new Set(
       [
         ...(previous?.reporters ?? []),
-        ...(input.campaign.uniqueRecipients ?? []),
+        ...(reportersOverride ?? input.campaign.uniqueRecipients ?? []),
         ...(wave?.reporters ?? []),
       ].map(address => address.trim().toLowerCase())
     );
@@ -945,14 +1011,36 @@ export class CampaignResponseService {
     input: CampaignReportInput,
     onReach?: ReachBasis,
     sender?: string,
-    byWave = false
+    byWave = false,
+    claim?: { token: string; members: WaveMember[] }
   ): Promise<CampaignResponseOutcome> {
-    // The sender's other campaigns in the window that no incident has yet:
+    // The sender's other campaigns in the window that no incident has yet,
+    // claimed so that no other invocation opens a second incident for them:
     // they become part of this one
-    const members = sender ? await this.store.unlinkedWave(sender, this.linkSince()) : [];
+    let token = claim?.token;
+    let members = claim?.members ?? [];
+    if (sender && !claim) {
+      token = randomUUID();
+      members = await this.store.claimWave(sender, this.linkSince(), token);
+      if (!members.some(member => member.campaignSignature === input.match.signature)) {
+        // Another report holds this campaign's row: it is opening the wave
+        const joined = await this.awaitWaveIncident(input.match.signature);
+        if (joined) {
+          await this.store.releaseWaveClaim(token);
+          return this.update(joined, input, sender);
+        }
+      }
+    }
     const wave = sender ? this.waveSummary(sender, members) : undefined;
     let reach = mergeReach(undefined, input.blastRadius, input.blastRadiusEnabled);
-    const base = this.summaryFrom(input, undefined, wave);
+    // A wave counts its own reports and reporters, in the window; the
+    // campaign's lifetime reporters belong to its own threshold only
+    const base = this.summaryFrom(
+      input,
+      undefined,
+      wave,
+      byWave ? (wave?.reporters ?? []) : undefined
+    );
     const detected = onReach
       ? { ...base, detectedBy: reachDetectedBy(onReach), openedOnReach: onReach }
       : byWave && wave
@@ -962,7 +1050,9 @@ export class CampaignResponseService {
           }
         : base;
     let summary = this.withDelivery(detected, reach);
-    const reportCount = Math.max(input.match.detectionCount, wave?.reports ?? 0);
+    const reportCount = byWave
+      ? (wave?.reports ?? input.match.detectionCount)
+      : Math.max(input.match.detectionCount, wave?.reports ?? 0);
     const { incident, created } = await this.store.createIncident({
       campaignId: input.campaign.id,
       campaignSignature: input.match.signature,
@@ -973,7 +1063,14 @@ export class CampaignResponseService {
       reportCount,
     });
     if (!created) {
-      // Another report opened it a moment ago (either trigger): join it
+      // Another report opened it a moment ago (either trigger): join it,
+      // with the campaigns this one claimed
+      if (sender && token) {
+        await this.store.linkWaveMembers(incident.id, sender, [
+          ...new Set([input.match.signature, ...members.map(member => member.campaignSignature)]),
+        ]);
+        await this.store.releaseWaveClaim(token);
+      }
       return this.update(incident, input, sender);
     }
     if (sender) {
@@ -1064,9 +1161,19 @@ export class CampaignResponseService {
       return 'incident_closed';
     }
     let reach = mergeReach(stored.reach, input.blastRadius, input.blastRadiusEnabled);
-    let summary = this.withDelivery(this.summaryFrom(input, stored.summary, wave), reach);
-    if (sender && wave && linkedNow) {
-      // A new subject joined the wave: look at the sender's whole window again
+    // A linked campaign's lifetime reporters are not this incident's: only
+    // this report's own reporter (and the wave's) are added
+    const reporter = this.reporterOf(input);
+    let summary = this.withDelivery(
+      this.summaryFrom(input, stored.summary, wave, own ? undefined : reporter ? [reporter] : []),
+      reach
+    );
+    const senderAnchors = (incidentSummary: IncidentSummary): number =>
+      anchorsOf(incidentSummary).filter(anchor => anchor.senderAddress === sender).length;
+    if (sender && wave && (linkedNow || senderAnchors(summary) > senderAnchors(stored.summary))) {
+      // A new subject joined the wave, or another reported copy from the
+      // sender was confirmed (a first one, or a wider window): look at the
+      // sender's whole window again
       reach = await this.withWaveReach(reach, summary, sender, members, input);
       summary = this.withDelivery(summary, reach);
     }
@@ -1248,8 +1355,8 @@ export class CampaignResponseService {
           campaignSignature: signature,
           senderAddress: waveSender,
           subject: input.subject.slice(0, 300),
-          reportCount: 0,
-          reporters: [],
+          reports: 0,
+          windowStart: this.linkSince(),
         }))
       ) {
         await this.store.linkWaveMembers(incident.id, waveSender, [signature]);

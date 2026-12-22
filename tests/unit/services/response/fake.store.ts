@@ -117,6 +117,11 @@ export class FakeResponseStore {
     }
   }
 
+  /** Claim tokens of wave rows, by campaign and sender (claim_token / claimed_until) */
+  private claims = new Map<string, { token: string; until: number }>();
+  private memberKey = (m: { campaignSignature: string; senderAddress: string }): string =>
+    `${m.campaignSignature}\n${m.senderAddress}`;
+
   async recordWaveSighting(sighting: WaveSighting): Promise<boolean> {
     if (this.waveUnavailable) {
       return false;
@@ -127,9 +132,18 @@ export class FakeResponseStore {
         m.campaignSignature === sighting.campaignSignature &&
         m.senderAddress === sighting.senderAddress
     );
-    if (row) {
-      row.reportCount = Math.max(row.reportCount, sighting.reportCount);
-      row.reporters = [...new Set([...row.reporters, ...sighting.reporters])].sort();
+    const reporters = sighting.reporter ? [sighting.reporter] : [];
+    const anchors = sighting.anchor ? [structuredClone(sighting.anchor)] : [];
+    if (row && row.lastReportAt < sighting.windowStart) {
+      // As the real UPDATE: a row last reported before the window starts again
+      row.reportCount = sighting.reports;
+      row.reporters = reporters;
+      row.anchors = anchors;
+      row.firstReportAt = now;
+      row.lastReportAt = now;
+    } else if (row) {
+      row.reportCount += sighting.reports;
+      row.reporters = [...new Set([...row.reporters, ...reporters])].sort();
       row.subject ??= sighting.subject;
       const anchor = sighting.anchor;
       if (
@@ -145,14 +159,49 @@ export class FakeResponseStore {
         campaignSignature: sighting.campaignSignature,
         senderAddress: sighting.senderAddress,
         subject: sighting.subject,
-        reportCount: sighting.reportCount,
-        reporters: [...sighting.reporters],
-        anchors: sighting.anchor ? [structuredClone(sighting.anchor)] : [],
+        reportCount: sighting.reports,
+        reporters,
+        anchors,
         firstReportAt: now,
         lastReportAt: now,
       });
     }
     return true;
+  }
+
+  async claimWave(senderAddress: string, since: Date, token: string): Promise<WaveMember[]> {
+    if (this.waveUnavailable) {
+      return [];
+    }
+    const now = this.clock().getTime();
+    const claimed = this.waveMembers.filter(m => {
+      const held = this.claims.get(this.memberKey(m));
+      return (
+        m.senderAddress === senderAddress &&
+        !m.incidentId &&
+        m.lastReportAt > since &&
+        (!held || held.until < now)
+      );
+    });
+    for (const member of claimed) {
+      this.claims.set(this.memberKey(member), { token, until: now + 120_000 });
+    }
+    return structuredClone(claimed);
+  }
+
+  async releaseWaveClaim(token: string): Promise<void> {
+    for (const [key, held] of this.claims) {
+      if (held.token === token) {
+        this.claims.delete(key);
+      }
+    }
+  }
+
+  /** Test hook: another invocation holds these rows */
+  holdWave(senderAddress: string, token = 'other-invocation'): void {
+    for (const member of this.waveMembers.filter(m => m.senderAddress === senderAddress)) {
+      this.claims.set(this.memberKey(member), { token, until: this.clock().getTime() + 120_000 });
+    }
   }
 
   async getIncidentByWaveMember(signature: string): Promise<CampaignIncident | undefined> {
@@ -209,6 +258,7 @@ export class FakeResponseStore {
         !member.incidentId
       ) {
         member.incidentId = incidentId;
+        this.claims.delete(this.memberKey(member));
         linked++;
       }
     }
@@ -225,7 +275,13 @@ export class FakeResponseStore {
   async getIncidentForAnalysis(analysisId: string): Promise<CampaignIncident | undefined> {
     this.check();
     const signature = this.analyses.get(analysisId);
-    return signature ? this.getIncidentBySignature(signature) : undefined;
+    if (!signature) {
+      return undefined;
+    }
+    return (
+      (await this.getIncidentBySignature(signature)) ??
+      (await this.getIncidentByWaveMember(signature))
+    );
   }
 
   async createAction(action: NewAction): Promise<ResponseAction> {

@@ -206,14 +206,15 @@ describe('ResponseStore', () => {
       store.recordWaveSighting({
         campaignSignature: 's',
         senderAddress: 'x@example.net',
-        reportCount: 1,
-        reporters: [],
+        reports: 1,
+        windowStart: new Date(0),
       })
     ).resolves.toBe(false);
     await expect(store.unlinkedWave('x@example.net', new Date(0))).resolves.toEqual([]);
     await expect(store.findOpenWaveIncident('x@example.net', new Date(0))).resolves.toBe(undefined);
     await expect(store.linkWaveMembers('i1', 'x@example.net', ['s'])).resolves.toBe(0);
     await expect(store.waveOf('i1')).resolves.toEqual([]);
+    await expect(store.claimWave('x@example.net', new Date(0), 't')).resolves.toEqual([]);
   });
 
   it('links nothing, without a query, for no campaigns; parameterizes the sender', async () => {

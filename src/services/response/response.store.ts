@@ -58,13 +58,21 @@ export interface WaveSighting {
   /** Lower case */
   senderAddress: string;
   subject?: string;
-  /** The campaign's report count as the tracker has it */
-  reportCount: number;
-  /** The campaign's reporters, lower case */
-  reporters: string[];
+  /** 1 for a report; 0 for a sighting that is not a report (the fan-out scan) */
+  reports: 0 | 1;
+  /** This report's reporter, lower case */
+  reporter?: string;
   /** This report's confirmed reported copy, when it has one */
   anchor?: RemovalAnchor;
+  /**
+   * The start of the link window: a row last reported before it is a past
+   * wave, and its count, reporters and anchors start again with this one
+   */
+  windowStart: Date;
 }
+
+/** How long a wave claim holds when its invocation never finishes */
+const WAVE_CLAIM_SECONDS = 120;
 
 /** Anything that runs one parameterized statement */
 export interface Queryable {
@@ -358,24 +366,32 @@ export class ResponseStore {
          (campaign_signature, sender_address, subject, report_count, reporters, anchors)
        VALUES ($1, $2, $3, $4, $5, $6::jsonb)
        ON CONFLICT (campaign_signature, sender_address) DO UPDATE SET
-         report_count = GREATEST(campaign_wave_members.report_count, EXCLUDED.report_count),
-         reporters = ARRAY(SELECT DISTINCT r FROM unnest(campaign_wave_members.reporters || EXCLUDED.reporters) AS r ORDER BY r),
+         report_count = CASE WHEN campaign_wave_members.last_report_at < $7
+           THEN EXCLUDED.report_count
+           ELSE campaign_wave_members.report_count + EXCLUDED.report_count END,
+         reporters = CASE WHEN campaign_wave_members.last_report_at < $7
+           THEN EXCLUDED.reporters
+           ELSE ARRAY(SELECT DISTINCT r FROM unnest(campaign_wave_members.reporters || EXCLUDED.reporters) AS r ORDER BY r) END,
          subject = COALESCE(campaign_wave_members.subject, EXCLUDED.subject),
          anchors = CASE
+           WHEN campaign_wave_members.last_report_at < $7 THEN EXCLUDED.anchors
            WHEN jsonb_array_length(campaign_wave_members.anchors) >= ${MAX_INCIDENT_ANCHORS}
              OR campaign_wave_members.anchors @> EXCLUDED.anchors
              THEN campaign_wave_members.anchors
            ELSE campaign_wave_members.anchors || EXCLUDED.anchors
          END,
+         first_report_at = CASE WHEN campaign_wave_members.last_report_at < $7
+           THEN NOW() ELSE campaign_wave_members.first_report_at END,
          last_report_at = NOW()
        RETURNING campaign_signature`,
       [
         sighting.campaignSignature,
         sighting.senderAddress,
         sighting.subject?.slice(0, 300) ?? null,
-        sighting.reportCount,
-        sighting.reporters.slice(0, 200),
+        sighting.reports,
+        sighting.reporter ? [sighting.reporter] : [],
         JSON.stringify(sighting.anchor ? [sighting.anchor] : []),
+        sighting.windowStart,
       ]
     );
     return rows !== undefined;
@@ -426,6 +442,34 @@ export class ResponseStore {
   }
 
   /**
+   * Claim this sender's unlinked campaigns reported since `since` for
+   * opening one incident: one conditional UPDATE, so when two reports of the
+   * wave arrive at once only one gets the rows (the other gets those it was
+   * not beaten to, often none). A claim lapses after two minutes if its
+   * invocation never links them. Returns the rows claimed.
+   */
+  async claimWave(senderAddress: string, since: Date, token: string): Promise<WaveMember[]> {
+    const rows = await this.runWave(
+      `UPDATE campaign_wave_members
+          SET claim_token = $3, claimed_until = NOW() + make_interval(secs => ${WAVE_CLAIM_SECONDS})
+        WHERE sender_address = $1 AND incident_id IS NULL AND last_report_at > $2
+          AND (claim_token IS NULL OR claimed_until < NOW())
+        RETURNING *`,
+      [senderAddress, since, token]
+    );
+    return (rows ?? []).map(mapMember);
+  }
+
+  /** Give up a claim that opened nothing */
+  async releaseWaveClaim(token: string): Promise<void> {
+    await this.runWave(
+      `UPDATE campaign_wave_members SET claim_token = NULL, claimed_until = NULL
+        WHERE claim_token = $1 AND incident_id IS NULL`,
+      [token]
+    );
+  }
+
+  /**
    * Link these campaigns of the sender to the incident. A campaign already
    * linked to an incident is left where it is. Returns how many were linked.
    */
@@ -439,7 +483,7 @@ export class ResponseStore {
     }
     const rows = await this.runWave(
       `UPDATE campaign_wave_members
-          SET incident_id = $1, linked_at = NOW()
+          SET incident_id = $1, linked_at = NOW(), claim_token = NULL, claimed_until = NULL
         WHERE sender_address = $2 AND campaign_signature = ANY($3) AND incident_id IS NULL
         RETURNING campaign_signature`,
       [incidentId, senderAddress, signatures]
@@ -465,7 +509,21 @@ export class ResponseStore {
         LIMIT 1`,
       [analysisId]
     );
-    return rows[0] ? mapIncident(rows[0]) : undefined;
+    if (rows[0]) {
+      return mapIncident(rows[0]);
+    }
+    // An analysis of a campaign linked to a wave's incident (migration 007;
+    // without it, as before: no incident)
+    const linked = await this.runWave(
+      `SELECT ci.* FROM email_analyses ea
+         JOIN campaign_wave_members m ON m.campaign_signature = ea.campaign_signature
+         JOIN campaign_incidents ci ON ci.id = m.incident_id
+        WHERE ea.id = $1
+        ORDER BY m.linked_at DESC NULLS LAST
+        LIMIT 1`,
+      [analysisId]
+    );
+    return linked?.[0] ? mapIncident(linked[0]) : undefined;
   }
 
   async createAction(action: NewAction): Promise<ResponseAction> {

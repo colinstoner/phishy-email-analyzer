@@ -54,6 +54,7 @@ import type {
   RemovalScope,
 } from './response.types';
 import type { RemovalLimits } from './scope';
+import { MAX_RECEIVED_WINDOW_MS } from '../graph-write/write.protocol';
 
 export const DEFAULT_SAME_MESSAGE_SPREAD_MINUTES = 60;
 
@@ -312,6 +313,12 @@ export function senderWaveOf(
       continue;
     }
     const span = rules.sameMessageSpreadMinutes * 60_000;
+    // The write broker accepts a received window of at most 12 hours; a
+    // wider wave falls back to the sender-and-subject rule (never a wider
+    // write protocol)
+    if (last + span - (first - span) > MAX_RECEIVED_WINDOW_MS) {
+      continue;
+    }
     candidates.push({
       senderAddress,
       anchors: group,

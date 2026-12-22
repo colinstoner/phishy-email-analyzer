@@ -954,6 +954,7 @@ async function processEmailEvent(
       analysis,
       emailData,
       ...(storedAnalysisId ? { analysisId: storedAnalysisId } : {}),
+      reporter: emailData.originalForwarder ?? emailData.from_email,
       ...(blastRadiusResult ? { blastRadius: blastRadiusResult } : {}),
       blastRadiusEnabled: services.graph.blastRadius,
       reporterReply,

@@ -377,7 +377,11 @@ function recordingExecutor(): RemovalExecutor {
 
 function setup(
   cfg: Partial<CampaignResponseConfig> = {},
-  options: { waveLookup?: BlastRadiusReport; removal?: boolean } = {}
+  options: {
+    waveLookup?: BlastRadiusReport;
+    removal?: boolean;
+    sleep?: (ms: number) => Promise<void>;
+  } = {}
 ) {
   let now = new Date(at(20));
   const clock = (): Date => now;
@@ -410,6 +414,7 @@ function setup(
     ...(options.removal ? { removalExecutor: recordingExecutor() } : {}),
     senderWaveLookup,
     now: clock,
+    sleep: options.sleep ?? (async () => undefined),
     newReference: () =>
       `PHY-WAVE-BBBB-CCCC-${'ABCDEFGHJKMNPQRS'[++refs % 16]}${'2345'[refs % 4]}XA`,
   });
@@ -707,5 +712,152 @@ describe('removal across a wave', () => {
     expect(sent[sent.length - 1].text).toContain(
       "Reported copies with different subjects from the same sender are now confirmed in two people's mailboxes"
     );
+  });
+});
+
+describe('review follow-ups', () => {
+  it('counts each report in the window, never a campaign’s lifetime totals or reporters', async () => {
+    const { service, store } = setup();
+    // Two old campaigns with long histories: one new report each
+    for (const n of [1, 2]) {
+      const input = waveReport(n);
+      input.match.detectionCount = 40;
+      input.campaign.uniqueRecipients = Array.from(
+        { length: 9 },
+        (_, i) => `old${n}-${i}@example.com`
+      );
+      expect(await service.handleCampaignReport(input)).toBe('below_threshold');
+    }
+    expect(store.waveMembers.map(m => [m.reportCount, m.reporters])).toEqual([
+      [1, ['reporter1@example.com']],
+      [1, ['reporter2@example.com']],
+    ]);
+    expect(store.incidents).toEqual([]);
+    // The third report opens the wave: 3 reports, 3 reporters, none of the history
+    const third = waveReport(3);
+    third.campaign.uniqueRecipients = ['old3@example.com', 'reporter3@example.com'];
+    expect(await service.handleCampaignReport(third)).toBe('opened');
+    expect(store.incidents[0].reportCount).toBe(3);
+    expect(store.incidents[0].summary.reporters?.sort()).toEqual([
+      'reporter1@example.com',
+      'reporter2@example.com',
+      'reporter3@example.com',
+    ]);
+  });
+
+  it('starts a quiet campaign’s count again once it falls outside the window', async () => {
+    const { service, store, advance } = setup({ linkWindowHours: 1 });
+    await service.handleCampaignReport(waveReport(1));
+    advance(2 * 3_600_000);
+    await service.handleCampaignReport(waveReport(1));
+    expect(store.waveMembers[0].reportCount).toBe(1);
+  });
+
+  it('two reports opening one wave at once: the one beaten to the claim joins the other’s incident', async () => {
+    const { service, store } = setup(
+      {},
+      {
+        // While this report waits, the other invocation opens and links the wave
+        sleep: async () => {
+          if (store.incidents.length === 0) {
+            const { incident } = await store.createIncident({
+              campaignSignature: 'other-invocation',
+              reference: 'PHY-OTHR-BBBB-CCCC-DDDD',
+              trigger: 'reports',
+              summary: {
+                verdict: 'bec',
+                riskScore: 92,
+                riskLevel: 'critical',
+                reasons: [],
+                detectedBy: 'x',
+              },
+              reach: {
+                status: 'complete',
+                totals: {
+                  recipients: 0,
+                  read: 0,
+                  replied: 0,
+                  forwarded: 0,
+                  stillInInbox: 0,
+                  notDelivered: 0,
+                },
+                unlisted: 0,
+                recipients: [],
+                caveats: [],
+              },
+              reportCount: 3,
+            });
+            await store.linkWaveMembers(
+              incident.id,
+              SENDER,
+              store.waveMembers.map(m => m.campaignSignature)
+            );
+          }
+        },
+      }
+    );
+    await service.handleCampaignReport(waveReport(1));
+    await service.handleCampaignReport(waveReport(2));
+    // Another invocation holds the wave's rows when report 3 arrives
+    const third = waveReport(3);
+    await store.recordWaveSighting({
+      campaignSignature: third.match.signature,
+      senderAddress: SENDER,
+      reports: 1,
+      reporter: 'reporter3@example.com',
+      windowStart: new Date(0),
+    });
+    store.holdWave(SENDER);
+    const outcome = await service.handleCampaignReport(third);
+    expect(['updated', 'update_deferred', 'unchanged']).toContain(outcome);
+    expect(store.incidents).toHaveLength(1);
+    expect(store.incidents[0].reference).toBe('PHY-OTHR-BBBB-CCCC-DDDD');
+  });
+
+  it('a false-positive reply on a linked campaign’s analysis closes the wave’s incident', async () => {
+    const { service, store, advance } = setup();
+    for (const n of [1, 2, 3]) {
+      await service.handleCampaignReport(waveReport(n));
+    }
+    advance(31 * 60_000);
+    const fourth = { ...waveReport(4), analysisId: '7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f' };
+    await service.handleCampaignReport(fourth);
+    store.analyses.set(fourth.analysisId, fourth.match.signature);
+    await service.onVerdict(fourth.analysisId, 'false_positive', TEAM[0]);
+    expect(store.incidents[0].status).toBe('false_positive');
+  });
+
+  it('a later report of a linked campaign updates the incident even when it would not qualify', async () => {
+    const { service, store } = setup();
+    for (const n of [1, 2, 3]) {
+      await service.handleCampaignReport(waveReport(n));
+    }
+    const suspicious = waveReport(2, { verdict: 'suspicious' });
+    suspicious.match.shouldAlert = true;
+    suspicious.match.detectionCount = 3;
+    const outcome = await service.handleCampaignReport(suspicious);
+    expect(outcome).not.toBe('opened');
+    expect(store.incidents).toHaveLength(1);
+  });
+
+  it('refreshes the wave lookup when a reported copy is confirmed for an already-linked campaign', async () => {
+    const { service, senderWaveLookup } = setup({}, { waveLookup: report([row(7)]) });
+    for (const n of [1, 2, 3]) {
+      await service.handleCampaignReport(waveReport(n));
+    }
+    expect(senderWaveLookup).not.toHaveBeenCalled();
+    // A second report of campaign 2, this time with a confirmed reported copy
+    await service.handleCampaignReport(waveReport(2, { anchored: true }));
+    expect(senderWaveLookup).toHaveBeenCalledTimes(1);
+  });
+
+  it('never proposes a sender-wave window wider than the write broker accepts (12 hours)', () => {
+    const wide = { sameMessageSpreadMinutes: 360 };
+    expect(
+      senderWaveOf([anchorOf(1), anchorOf(61)], wide, { confirmed: false, maxSpanHours: 4 })
+    ).toBe(undefined);
+    expect(
+      senderWaveOf([anchorOf(1), anchorOf(61)], RULES, { confirmed: false, maxSpanHours: 4 })
+    ).toBeDefined();
   });
 });
